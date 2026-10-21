@@ -2347,6 +2347,31 @@ LegacyTrainingCenter = TrainingCenter
 class TrainingCenter(LegacyTrainingCenter):
     """Task-facing facade for account-free per-stock reference training."""
 
+    _RETIRED_REFERENCE_PARAMETERS = frozenset({"auto_replace"})
+
+    def _sanitize_reference_parameters(self, parameters):
+        """Drop retired legacy keys the reference architecture no longer accepts.
+
+        The web training card and saved defaults historically carried
+        ``auto_replace``; reference training replaces the active model on
+        acceptance by design, so the key is ignored with a recorded warning
+        instead of failing the request. Genuinely unknown keys still fail
+        loudly inside ``reference_training.parameters()``.
+        """
+        if parameters is None:
+            return None, []
+        dropped = sorted(key for key in parameters if key in self._RETIRED_REFERENCE_PARAMETERS)
+        if not dropped:
+            return parameters, []
+        kept = {key: value for key, value in parameters.items()
+                if key not in self._RETIRED_REFERENCE_PARAMETERS}
+        return kept, dropped
+
+    @staticmethod
+    def _retired_parameters_note(dropped):
+        return ("已忽略旧训练参数：" + ", ".join(dropped)
+                + "（参考训练验收通过即自动替换生效模型，无需该参数）")
+
     def _reference_call(self, method, *args, **kwargs):
         from my_strategy.services import reference_training
         return getattr(reference_training, method)(*args, runs_root=self.runs_root,
@@ -2359,6 +2384,7 @@ class TrainingCenter(LegacyTrainingCenter):
         return self._reference_call("profiles")
 
     def save_default(self, parameters, expected_revision):
+        parameters, _ = self._sanitize_reference_parameters(parameters)
         return self._reference_call("save_default", parameters, expected_revision=expected_revision)
 
     def preflight(self, parameters=None, profile_id=None, *, source_native_run_id=None,
@@ -2369,14 +2395,22 @@ class TrainingCenter(LegacyTrainingCenter):
             raise ValueError("参考训练仅复用已完成并核验的 native 来源；请提供 source_native_run_id")
         if parameters is None:
             parameters = self.profiles()["default_profile"]["parameters"]
-        return self._reference_call("preflight", parameters,
+        parameters, dropped = self._sanitize_reference_parameters(parameters)
+        result = self._reference_call("preflight", parameters,
             source_native_run_id=source_native_run_id, raw_source_run_id=raw_source_run_id,
             progress=progress)
+        if dropped:
+            result["warnings"] = [*(result.get("warnings") or []), self._retired_parameters_note(dropped)]
+        return result
 
     def validate_plan(self, plan_id, parameters=None, *, check_code=True):
+        parameters, _ = self._sanitize_reference_parameters(parameters)
         return self._reference_call("validate_plan", plan_id, parameters=parameters, check_code=check_code)
 
     def run_training_job(self, spec, progress=None, check_cancel=None, run_callback=None):
+        if spec.get("parameters"):
+            spec = dict(spec)
+            spec["parameters"], _ = self._sanitize_reference_parameters(spec["parameters"])
         if spec.get("resume_training_run_id") or spec.get("resume_from_job_id"):
             raise ValueError("旧模型标签和权重不适用于 reference_position_v1；请提交新预检计划")
         with self._training_resource(progress, check_cancel):

@@ -137,30 +137,63 @@ class CzscSession(IntentSession):
         self.pending: dict[str, Any] = {}
         self.confirmations: dict[str, dict[str, dict[tuple, str]]] = {
             frequency: {"fractals": {}, "pens": {}, "zones": {}} for frequency in FREQUENCIES}
+        # Pure-function memoization of the confirmation key builders, keyed by
+        # exactly the attribute values _pen_key/_zone_key/fractal keys read.
+        # Native getters clone objects per access, but clones share values, so
+        # content keys stay valid across days and a rebuilt (changed) item
+        # simply misses and recomputes. Separate namespaces per kind.
+        self._fx_key_cache: dict[tuple, tuple] = {}
+        self._pen_key_cache: dict[tuple, tuple] = {}
+        self._zone_key_cache: dict[tuple, tuple] = {}
 
-    def _advance(self, frequency: str, bar: Any, available: str) -> None:
+    def _fractal_key(self, fractal: Any) -> tuple:
+        raw = (fractal.dt, fractal.fx, fractal.mark)
+        key = self._fx_key_cache.get(raw)
+        if key is None:
+            key = (_day(raw[0]), float(raw[1]), str(raw[2]))
+            self._fx_key_cache[raw] = key
+        return key
+
+    def _pen_key_cached(self, pen: Any) -> tuple:
+        first, last = pen.fx_a, pen.fx_b
+        raw = (first.dt, last.dt, first.fx, last.fx)
+        key = self._pen_key_cache.get(raw)
+        if key is None:
+            key = (_day(raw[0]), _day(raw[1]), float(raw[2]), float(raw[3]))
+            self._pen_key_cache[raw] = key
+        return key
+
+    def _zone_key_cached(self, zone: Any) -> tuple:
+        raw = (zone.sdt, zone.edt, zone.zd, zone.zg)
+        key = self._zone_key_cache.get(raw)
+        if key is None:
+            key = (_day(raw[0]), _day(raw[1]), float(raw[2]), float(raw[3]))
+            self._zone_key_cache[raw] = key
+        return key
+
+    def _advance(self, frequency: str, bar: Any, available: str) -> list:
         self.closed[frequency].append(bar)
         if frequency not in self.kas:
             self.kas[frequency] = self.czsc.CZSC([bar], min_bi_len=int(self.config["min_bi_len"]), max_bi_num=int(self.config["max_bi_num"]))
         else:
             self.kas[frequency].update(bar)
-        if not self.collect_confirmations:
-            return
-        self.closed_available[frequency].append(available)
         analysis = self.kas[frequency]
+        finished = analysis.finished_bis
+        if not self.collect_confirmations:
+            return finished
+        self.closed_available[frequency].append(available)
         confirmed = self.confirmations[frequency]
         # Confirm a fractal when the third inclusion-adjusted bar is present.
         for fractal in analysis.fx_list:
-            confirmed["fractals"].setdefault((_day(fractal.dt), float(fractal.fx), str(fractal.mark)), available)
-        for pen in analysis.finished_bis:
-            confirmed["pens"].setdefault(_pen_key(pen), available)
+            confirmed["fractals"].setdefault(self._fractal_key(fractal), available)
+        for pen in finished:
+            confirmed["pens"].setdefault(self._pen_key_cached(pen), available)
         for zone in analysis.zs_list:
             if len(zone.bis) >= 3 and zone.is_valid():
-                confirmed["zones"].setdefault(_zone_key(zone), available)
-        finished = analysis.finished_bis
+                confirmed["zones"].setdefault(self._zone_key_cached(zone), available)
         if finished:
             last = finished[-1]
-            key = _pen_key(last)
+            key = self._pen_key_cached(last)
             if key not in self.divergence_seen[frequency]:
                 self.divergence_seen[frequency].add(key)
                 di = len(analysis.bi_list) - len(finished) + 1
@@ -171,15 +204,16 @@ class CzscSession(IntentSession):
                         "kind": "bottom" if "底背驰" in label else "top", "label": label,
                         "available_at": available, "confirmed_at": confirmed["pens"][key],
                         "is_confirmed": True, "signal_name": "cxt_five_bi_V230619", "di": di,
-                        "pen_anchors": [list(_pen_key(pen)) for pen in finished[-5:]],
+                        "pen_anchors": [list(self._pen_key_cached(pen)) for pen in finished[-5:]],
                         "scope": "原生五笔形态参考，非买卖确认；不改变策略"})
+        return finished
 
     def advance_structure(self, row: Any) -> tuple[str, float | None, float | None]:
         bar = to_raw_bar(row)
         date = _day(row.date)
         available = date + "T15:00:00+08:00"
         self.bg.update(bar)
-        self._advance("日线", bar, available)
+        daily = self._advance("日线", bar, available)
         higher_bars = self.bg.bars
         for frequency in ("周线", "月线"):
             latest = higher_bars[frequency][-1]
@@ -187,7 +221,6 @@ class CzscSession(IntentSession):
             if previous is not None and previous.dt != latest.dt:
                 self._advance(frequency, previous, available)
             self.pending[frequency] = latest
-        daily = self.kas["日线"].finished_bis
         direction = str(daily[-1].direction) if daily else "其他"
         weekly = self.closed["周线"]
         return direction, float(weekly[-1].close) if len(weekly) >= 2 else None, float(weekly[-2].close) if len(weekly) >= 2 else None
@@ -232,12 +265,12 @@ class CzscSession(IntentSession):
             if analysis is not None:
                 confirmed = self.confirmations[frequency]
                 for fractal in analysis.fx_list:
-                    key = (_day(fractal.dt), float(fractal.fx), str(fractal.mark))
+                    key = self._fractal_key(fractal)
                     fractals.append({"time": key[0], "price": key[1], "kind": "top" if str(fractal.mark) == "顶分型" else "bottom",
                                      "confirmed_at": confirmed["fractals"].get(key), "is_confirmed": key in confirmed["fractals"]})
-                finished = {_pen_key(pen) for pen in analysis.finished_bis}
+                finished = {self._pen_key_cached(pen) for pen in analysis.finished_bis}
                 for pen in analysis.bi_list:
-                    key = _pen_key(pen)
+                    key = self._pen_key_cached(pen)
                     if display_analysis is not analysis and key not in finished:
                         continue
                     pens.append({"start_time": key[0], "end_time": key[1], "start_price": key[2], "end_price": key[3],
@@ -245,7 +278,7 @@ class CzscSession(IntentSession):
                 if display_analysis is not analysis:
                     last_confirmed_end = pens[-1]["end_time"] if pens else None
                     for pen in display_analysis.bi_list:
-                        key = _pen_key(pen)
+                        key = self._pen_key_cached(pen)
                         start_time = observed_at[:10] if pen.fx_a.dt == pending_time else key[0]
                         end_time = observed_at[:10] if pen.fx_b.dt == pending_time else key[1]
                         if key in finished or start_time >= end_time or (last_confirmed_end and start_time < last_confirmed_end):
@@ -258,7 +291,7 @@ class CzscSession(IntentSession):
                 for zone in analysis.zs_list:
                     if len(zone.bis) < 3 or not zone.is_valid():
                         continue
-                    key = _zone_key(zone)
+                    key = self._zone_key_cached(zone)
                     zones.append({"start_time": key[0], "end_time": key[1], "low": key[2], "high": key[3],
                                   "confirmed_at": confirmed["zones"].get(key), "is_confirmed": True})
             zones.sort(key=lambda item: (item["start_time"], item["end_time"]))
@@ -284,6 +317,40 @@ def run_session(frame: pd.DataFrame, config: dict[str, Any]) -> CzscSession:
     for row in frame.itertuples(index=False):
         session.update(row)
     return session
+
+
+def filter_chart_payload(payload: dict[str, Any], start: str | None) -> dict[str, Any]:
+    """Reproduce ``CzscSession.payload(start)`` clipping on a full payload.
+
+    payload() computes every value over the complete observable history and
+    only then clips for display: bars/fractals/divergences/signals keep
+    ``time >= start``, pens/zones keep ``end_time >= start``, and
+    chart_indicators emits rows only for ``time >= start`` (each row's values
+    are start-independent). Zone directions are labelled against full history
+    before clipping. Filtering the unfiltered payload with the same rules is
+    therefore byte-identical to calling payload(start), and one cached full
+    payload serves every requested start.
+    """
+    if not start:
+        return payload
+    result: dict[str, Any] = {}
+    for frequency, section in payload.items():
+        indicators = section["indicators"]
+        chip_profiles = indicators.get("chip_profiles") or {}
+        rows = [row for row in indicators["rows"] if row["time"] >= start]
+        kept_profiles = {row["time"]: chip_profiles[row["time"]] for row in rows if row["time"] in chip_profiles}
+        clipped = dict(indicators, rows=rows, chip_profiles=kept_profiles,
+                       chip_profile=kept_profiles.get(rows[-1]["time"]) if rows else None)
+        result[frequency] = {
+            "bars": [item for item in section["bars"] if item["time"] >= start],
+            "fractals": [item for item in section["fractals"] if item["time"] >= start],
+            "pens": [item for item in section["pens"] if item["end_time"] >= start],
+            "zones": [item for item in section["zones"] if item["end_time"] >= start],
+            "indicators": clipped,
+            "divergences": [item for item in section["divergences"] if item["time"] >= start],
+            "signals": [item for item in section["signals"] if item["time"] >= start],
+        }
+    return result
 
 
 def _verified_next_session(day: str) -> tuple[str | None, dict[str, Any]]:

@@ -1,7 +1,6 @@
 """Causal, per-symbol reference exposure paths; no account, fills or broker state."""
 from __future__ import annotations
 
-import copy
 from collections import Counter, defaultdict
 from functools import lru_cache
 import hashlib
@@ -13,6 +12,7 @@ import numpy as np
 import pandas as pd
 
 from my_strategy.core.run_context import stable_hash
+from my_strategy.services.czsc_trend_support import copy_json
 
 REFERENCE_FAMILY = "reference_position_v1"
 DISPLAY_NAME = "参考买卖点与逐股仓位"
@@ -228,7 +228,7 @@ def _source_reference_events(pack, symbol, cutoff):
         at = day + "T15:00:00+08:00"
         clocks = [event.get(key) for key in ("available_at", "first_available_at", "first_confirmed_at",
             "origin_observed_at", "observed_at") if event.get(key) is not None]
-        if (event.get("symbol") != symbol or event.get("source") not in {"structure", "wyckoff"}
+        if (event.get("symbol") != symbol or event.get("source") not in {"structure", "wyckoff", "ict"}
             or not event.get("event_id") or not event.get("original_event_id") or not event.get("pattern_id")
             or event.get("confirmed") is not True or event.get("input_eligible") is not True
             or event.get("candidate_direction_valid", event.get("candidate_eligible")) is not True
@@ -236,7 +236,7 @@ def _source_reference_events(pack, symbol, cutoff):
             or not event.get("date") or str(event["date"])[:10] > day or day > cutoff
             or not event.get("available_at") or not clocks or not all(observable(clock, at) for clock in clocks)):
             continue
-        result.append(copy.deepcopy(event))
+        result.append(copy_json(event))
     return result
 
 
@@ -259,7 +259,8 @@ def _runtime_identity():
     """Fingerprint inference code independently of frozen training identity."""
     root = Path(__file__).resolve().parent.parent
     files = ("services/reference_runtime.py", "services/reference_model.py", "services/czsc_native_evidence.py",
-        "services/czsc_market_features.py", "services/czsc_market_profiles.py", "services/czsc_price_volume_features.py",
+        "services/czsc_ict_events.py", "services/czsc_market_features.py", "services/czsc_market_profiles.py",
+        "services/czsc_price_volume_features.py",
         "services/czsc_liquidity.py", "services/czsc_trend_support.py", "services/czsc_trend_consensus.py",
         "services/czsc_analysis.py", "adapters/czsc_adapter.py")
     hashes = {name: _file_sha256(root / name) for name in files}
@@ -289,7 +290,6 @@ def reference_overlay(features, calendar, *, model_run_id=None, model_fold=None,
     """Batch numeric inference by effective model, followed by a causal path."""
     from my_strategy.adapters.czsc_adapter import date_cutoff
     from my_strategy.core.device import get_default_device
-    from my_strategy.services.czsc_native_evidence import build_native_evidence
     from my_strategy.services.czsc_trend_support import VERIFIED_SOURCES
     from my_strategy.services.czsc_trend_consensus import observable
     from my_strategy.services.reference_model import prepare_inputs
@@ -317,7 +317,8 @@ def reference_overlay(features, calendar, *, model_run_id=None, model_fold=None,
     cfg = validate_position_policy({**(report or {}).get("config", {}).get("position", {}),
                                     **(consensus_config or {})})
     if prepared_native is None:
-        pack = build_native_evidence(frame, market_dates=calendar)
+        from my_strategy.services.native_pack_cache import get_or_build_native
+        pack, _native_origin = get_or_build_native(frame, calendar)
     else:
         pack = prepared_native
         packed = pack["frame"]
@@ -329,8 +330,20 @@ def reference_overlay(features, calendar, *, model_run_id=None, model_fold=None,
         frame[column] = inputs[column].to_numpy(copy=False)
     frame.attrs.update(inputs.attrs)
     frame["date"] = pd.to_datetime(frame.date).dt.strftime("%Y-%m-%d")
-    valid_quotes = np.array([_valid_ohlc(bar) for bar in frame.to_dict("records")], dtype=bool)
+    # Vectorized _valid_ohlc over the four quote columns: finite and positive,
+    # with the high covering and the low covered by the rest of the range.
+    # NaN/inf fail exactly as finite(...) returning None does row-wise.
+    ohlc = {field: pd.to_numeric(frame[field], errors="coerce").to_numpy(dtype=np.float64)
+            for field in ("open", "high", "low", "close")}
+    valid_quotes = np.ones(len(frame), dtype=bool)
+    for values in ohlc.values():
+        valid_quotes &= np.isfinite(values) & (values > 0)
+    with np.errstate(invalid="ignore"):
+        valid_quotes &= (ohlc["high"] >= np.maximum(ohlc["open"], np.maximum(ohlc["close"], ohlc["low"]))) & \
+                        (ohlc["low"] <= np.minimum(ohlc["open"], np.minimum(ohlc["close"], ohlc["high"])))
     frame["input_eligible"] = frame.input_eligible.to_numpy(bool) & valid_quotes
+    records = frame.to_dict("records")
+    input_eligible_flags = frame["input_eligible"].to_numpy(bool, copy=False)
     probs = np.full((len(frame), 3), np.nan, dtype=np.float32)
     resolutions = [None] * len(frame)
     model_statuses = ["models_disabled" if not use_models else "model_unavailable"] * len(frame)
@@ -343,7 +356,7 @@ def reference_overlay(features, calendar, *, model_run_id=None, model_fold=None,
         if selected:
             resolutions[index] = selected
             model_statuses[index] = "selected"
-            if bool(frame.iloc[index].get("input_eligible", False)):
+            if bool(input_eligible_flags[index]):
                 groups[str(selected["model_path"])].append(index)
     actual_device = get_default_device(device or "auto")
     assets_by_path = {}
@@ -364,8 +377,9 @@ def reference_overlay(features, calendar, *, model_run_id=None, model_fold=None,
     risk_values = risk_geometry(frame, cfg)
     risk_values.loc[~valid_quotes, "eligible"] = False
     risk_values.loc[~valid_quotes, ["stop", "distance", "cap"]] = np.nan
+    risk_records = risk_values.to_dict("records")
     for index in np.flatnonzero(~valid_quotes):
-        risk_values.iloc[index].reason_codes.append("reference_quote_ohlc_invalid")
+        risk_records[index]["reason_codes"].append("reference_quote_ohlc_invalid")
     # Independent cap research needs a verified 20-session price prefix, not
     # merely a finite cap from sparse/unverified historical observations.
     risk_quotes = frame.source.isin(VERIFIED_SOURCES).to_numpy() & frame.has_trade_price.eq(1).to_numpy()
@@ -373,7 +387,7 @@ def reference_overlay(features, calendar, *, model_run_id=None, model_fold=None,
     for field in ("open", "high", "low", "close"):
         values = pd.to_numeric(frame[field], errors="coerce").to_numpy(dtype=np.float64)
         risk_quotes &= np.isfinite(values) & (values > 0)
-    for index, bar in enumerate(frame.to_dict("records")):
+    for index, bar in enumerate(records):
         risk_quotes[index] &= (not bool(bar.get("wyckoff_corporate_action_suspected", False))
             and observable(bar.get("available_at"), str(bar["date"])[:10] + "T15:00:00+08:00"))
     session_positions = pd.Index([str(day)[:10] for day in calendar]).get_indexer(frame.date)
@@ -389,10 +403,10 @@ def reference_overlay(features, calendar, *, model_run_id=None, model_fold=None,
     rows, points, source_points = [], [], []
     counts = Counter()
     symbol = str(frame.iloc[0].symbol)
-    for index, bar in enumerate(frame.to_dict("records")):
+    for index, bar in enumerate(records):
         day, selected = str(bar["date"])[:10], resolutions[index]
         asset_identity = assets_by_path.get(str(selected["model_path"]), {}) if selected else {}
-        quote, risk = finite(bar.get("close")), risk_values.iloc[index]
+        quote, risk = finite(bar.get("close")), risk_records[index]
         eligible = bool(bar.get("input_eligible", False))
         gate = _gate_passed((selected or {}).get("predictive_gate"))
         up, down, neutral = [finite(value) for value in probs[index]]
@@ -421,35 +435,35 @@ def reference_overlay(features, calendar, *, model_run_id=None, model_fold=None,
         if not probability_scored:
             up, down, neutral = None, None, None
         reasons = list(dict.fromkeys(probability_reasons))
-        if not risk.eligible:
+        if not risk["eligible"]:
             reasons.append("reference_risk_geometry_unavailable")
-            reasons.extend(risk.reason_codes)
+            reasons.extend(risk["reason_codes"])
         if selected is not None and not gate:
             reasons.append("reference_predictive_gate_pending")
         quote_reliable = (valid_quotes[index] and bar.get("source") in VERIFIED_SOURCES
             and bar.get("has_trade_price") == 1 and not bool(bar.get("wyckoff_corporate_action_suspected", False))
             and observable(bar.get("available_at"), day + "T15:00:00+08:00"))
         invalid = quote_reliable and path.stop_price is not None and quote <= path.stop_price
-        position = path.advance(day=day, p_up=up, p_down=down, risk_cap=risk.cap,
-            stop_price=risk.stop, scored=probability_scored, predictive_passed=gate,
+        position = path.advance(day=day, p_up=up, p_down=down, risk_cap=risk["cap"],
+            stop_price=risk["stop"], scored=probability_scored, predictive_passed=gate,
             hard_invalidation=invalid, current_position_fraction=current_position_fraction,
             reason_codes=reasons)
-        risk_plan = {"status": "available" if risk.eligible else "unavailable", "date": day,
+        risk_plan = {"status": "available" if risk["eligible"] else "unavailable", "date": day,
             "reference_price": quote, "reference_price_date": day, "reference_price_source": "signal_day_close",
-            "stop_price": finite(risk.stop), "invalidation_price": finite(risk.stop),
-            "stop_distance_fraction": finite(risk.distance), "atr14": finite(risk.atr),
-            "prior_low20": finite(risk.prior_low20), "atr_stop_price": finite(risk.atr_stop_price),
-            "diagnostic_stop_price": finite(risk.diagnostic_stop_price),
-            "diagnostic_stop_distance_fraction": finite(risk.diagnostic_stop_distance_fraction),
-            "risk_position_cap_fraction": finite(risk.cap), "max_position_fraction": cfg["max_stock_weight"],
+            "stop_price": finite(risk["stop"]), "invalidation_price": finite(risk["stop"]),
+            "stop_distance_fraction": finite(risk["distance"]), "atr14": finite(risk["atr"]),
+            "prior_low20": finite(risk["prior_low20"]), "atr_stop_price": finite(risk["atr_stop_price"]),
+            "diagnostic_stop_price": finite(risk["diagnostic_stop_price"]),
+            "diagnostic_stop_distance_fraction": finite(risk["diagnostic_stop_distance_fraction"]),
+            "risk_position_cap_fraction": finite(risk["cap"]), "max_position_fraction": cfg["max_stock_weight"],
             "risk_budget_fraction": cfg["risk_budget"], "source_event_ids": [],
             "reference_price_band": {"low": None, "high": None, "reference_only": True},
-            "reason_codes": [] if risk.eligible else ["reference_risk_geometry_unavailable", *risk.reason_codes],
-            "risk_cap_evidence_reliable": bool(risk.eligible and risk_history_reliable[index]),
+            "reason_codes": [] if risk["eligible"] else ["reference_risk_geometry_unavailable", *risk["reason_codes"]],
+            "risk_cap_evidence_reliable": bool(risk["eligible"] and risk_history_reliable[index]),
             "basis": "严格先验ATR与20日低价形成的风险上限；不是积极目标。"}
         position.update(reference_price=quote, reference_price_date=day,
                         risk_cap_evidence_reliable=risk_plan["risk_cap_evidence_reliable"],
-                        reference_price_band=copy.deepcopy(risk_plan["reference_price_band"]))
+                        reference_price_band=dict(risk_plan["reference_price_band"]))
         action = position["action"]
         source_events = source_by_day.get(day, [])
         if any(event.get("side") == "SELL" for event in source_events) and position["target_position_fraction"] == 0 and action == "WAIT":
@@ -458,18 +472,18 @@ def reference_overlay(features, calendar, *, model_run_id=None, model_fold=None,
             event.update(reference_layer="source", reference_only=True, analysis_mode="reference",
                 account_scope="none", date=day, signal_date=day, direction_eligible=True,
                 reference_price=quote, reference_price_date=day, action=event["side"],
-                source_label={"structure": "结构", "wyckoff": "量价"}.get(event["source"], event["source"]))
+                source_label={"structure": "结构", "wyckoff": "量价", "ict": "ICT"}.get(event["source"], event["source"]))
         source_points.extend(source_events)
         native = native_days.get(day, {})
         agents = {"ma": {"label": "联合方向模型", "status": model_status,
             "p_up": up, "p_down": down, "p_neutral": neutral, "in_scope": probability_scored,
-            "probability_scored": probability_scored, "risk_geometry_available": bool(risk.eligible),
+            "probability_scored": probability_scored, "risk_geometry_available": bool(risk["eligible"]),
             "predictive_gate_passed": gate, "position_usable": position["position_usable"],
             "buy_contribution": None, "sell_contribution": None,
-            "model_asset_identity": copy.deepcopy(asset_identity),
-            "model_identity": {**copy.deepcopy(selected or {}), "model_asset_identity": copy.deepcopy(asset_identity)}
+            "model_asset_identity": dict(asset_identity),
+            "model_identity": {**(selected or {}), "model_asset_identity": dict(asset_identity)}
                 if selected else {}, "reason_codes": list(dict.fromkeys(probability_reasons))}}
-        for source in ("structure", "wyckoff"):
+        for source in ("structure", "wyckoff", "ict"):
             evidence = native.get(source, {})
             state = evidence.get("current_state", {})
             agents[source] = {"status": "scored" if evidence.get("input_eligible") else "input_ineligible",
@@ -482,8 +496,8 @@ def reference_overlay(features, calendar, *, model_run_id=None, model_fold=None,
         recommendation = {"action": action, "reference_only": True, "analysis_mode": "reference",
             "date": day, "signal_date": day, "available_at": day + "T15:00:00+08:00",
             "reference_price": quote, "reference_close": quote, "reference_price_date": day,
-            "reference_price_source": "signal_day_close", "position_reference": copy.deepcopy(position),
-            "reference_risk_plan": copy.deepcopy(risk_plan), "basis": position["basis"],
+            "reference_price_source": "signal_day_close", "position_reference": dict(position),
+            "reference_risk_plan": dict(risk_plan), "basis": position["basis"],
             "execution_basis": "参考目标变化，不模拟成交或记录实际持仓。"}
         row = {"symbol": symbol, "date": day, "available_at": day + "T15:00:00+08:00",
             "analysis_mode": "reference", "reference_only": True, "account_scope": "none",
@@ -492,14 +506,14 @@ def reference_overlay(features, calendar, *, model_run_id=None, model_fold=None,
             "reference_close": quote, "reference_price_date": day, "reference_price_source": "signal_day_close",
             "position_reference": position, "reference_risk_plan": risk_plan,
             "reference_recommendation": recommendation, "source_reference_points": source_events,
-            "events": copy.deepcopy(source_events), "agents": agents, "buy_base_score": up,
+            "events": [dict(event) for event in source_events], "agents": agents, "buy_base_score": up,
             "sell_base_score": down, "high_return_probability": None, "exit_probability": None,
             "reason_codes": position["reason_codes"], "model_resolution": {**(selected or {}),
                 "model_family": REFERENCE_FAMILY, "schema_family": REFERENCE_FAMILY, "display_name": DISPLAY_NAME,
                 "direction_probabilities": {"p_up": up, "p_down": down, "p_neutral": neutral},
                 "probability_scored": probability_scored, "status": model_status,
                 "predictive_gate_passed": gate, "reason_codes": list(dict.fromkeys(probability_reasons)),
-                "model_asset_identity": copy.deepcopy(asset_identity),
+                "model_asset_identity": dict(asset_identity),
                 "publication_allowed": False, "probability": None},
             "historical_reconstruction": bool((selected or {}).get("research_reconstruction"))}
         if action != "WAIT":
@@ -518,7 +532,7 @@ def reference_overlay(features, calendar, *, model_run_id=None, model_fold=None,
             row["event_id"] = point["event_id"]
         counts[position["score_status"]] += 1
         rows.append(row)
-    latest = copy.deepcopy(rows[-1])
+    latest = copy_json(rows[-1])
     if latest["date"] != cutoff:
         position = path.advance(day=cutoff, scored=False, predictive_passed=False,
             current_position_fraction=current_position_fraction, reason_codes=["missing_target_market_session"])
@@ -527,18 +541,18 @@ def reference_overlay(features, calendar, *, model_run_id=None, model_fold=None,
             reference_price_date=cutoff, position_reference=position, events=[], source_reference_points=[],
             reason_codes=position["reason_codes"], model_resolution={}, historical_reconstruction=False,
             buy_base_score=None, sell_base_score=None, high_return_probability=None, exit_probability=None,
-            agents={source: {"label": "联合方向模型" if source == "ma" else "结构" if source == "structure" else "量价",
+            agents={source: {"label": "联合方向模型" if source == "ma" else "结构" if source == "structure" else "量价" if source == "wyckoff" else "ICT",
                 "status": "input_ineligible", "in_scope": False, "probability_scored": False,
                 "risk_geometry_available": False, "predictive_gate_passed": False, "position_usable": False,
                 "p_up": None, "p_down": None, "p_neutral": None, "model_identity": {},
                 "model_asset_identity": {},
                 "buy_contribution": None, "sell_contribution": None,
-                "reason_codes": ["missing_target_market_session"]} for source in ("ma", "structure", "wyckoff")})
+                "reason_codes": ["missing_target_market_session"]} for source in ("ma", "structure", "wyckoff", "ict")})
         latest.pop("event_id", None)
         latest["reference_recommendation"] = {"action": "WAIT", "reference_only": True,
             "analysis_mode": "reference", "date": cutoff, "signal_date": cutoff,
             "available_at": cutoff + "T15:00:00+08:00", "reference_price": None,
-            "reference_price_date": cutoff, "position_reference": copy.deepcopy(position),
+            "reference_price_date": cutoff, "position_reference": position,
             "basis": "请求日缺少行情；上一参考目标仅作为陈旧记录保留。"}
         latest["reference_risk_plan"] = {"status": "unavailable", "date": cutoff, "reference_price": None,
             "reference_price_date": cutoff, "risk_position_cap_fraction": None,
@@ -546,12 +560,12 @@ def reference_overlay(features, calendar, *, model_run_id=None, model_fold=None,
             "prior_low20": None, "atr_stop_price": None, "diagnostic_stop_price": None,
             "diagnostic_stop_distance_fraction": None, "risk_cap_evidence_reliable": False,
             "reason_codes": ["missing_target_market_session"]}
-        latest["reference_recommendation"]["reference_risk_plan"] = copy.deepcopy(latest["reference_risk_plan"])
+        latest["reference_recommendation"]["reference_risk_plan"] = copy_json(latest["reference_risk_plan"])
     latest.update(model_family=REFERENCE_FAMILY, schema_family=REFERENCE_FAMILY, display_name=DISPLAY_NAME,
         model_policy="disabled" if not use_models else "pinned" if model_fold else "auto",
         model_fold=model_fold if use_models else None)
     prepared = {"version": REFERENCE_FAMILY, "config": cfg, "config_hash": stable_hash(cfg),
-        "rows": copy.deepcopy(rows), "events": points, "direction_points": points,
+        "rows": rows, "events": points, "direction_points": points,
         "mode": "reference", "reference_only": True, "analysis_mode": "reference",
         "candidate_policy": "causal_per_symbol_target_changes"}
     runtime_identity = _runtime_identity()
@@ -573,16 +587,17 @@ def reference_overlay(features, calendar, *, model_run_id=None, model_fold=None,
         "analysis_mode": "reference", "reference_only": True, "account_scope": "none",
         "models_enabled": bool(use_models), "structure_only": not use_models,
         "rows": rows, "trend_consensus": prepared, "reference_points": points,
-        "source_reference_points": source_points, "reference_risk_plan": copy.deepcopy(latest["reference_risk_plan"]),
-        "position_reference": copy.deepcopy(latest["position_reference"]),
-        "reference_recommendation": copy.deepcopy(latest["reference_recommendation"]),
+        "source_reference_points": source_points, "reference_risk_plan": copy_json(latest["reference_risk_plan"]),
+        "position_reference": copy_json(latest["position_reference"]),
+        "reference_recommendation": copy_json(latest["reference_recommendation"]),
         "account_actions": None, "latest_decision": latest, "features": frame, "native_pack": pack,
-        "wyckoff_events": pack.get("wyckoff_events", []), "usage_mode": model_mode,
+        "wyckoff_events": pack.get("wyckoff_events", []), "ict_events": pack.get("ict_events", []),
+        "usage_mode": model_mode,
         "model_run_id": root.name if root else None,
-        "model_asset_identity": copy.deepcopy((latest.get("agents", {}).get("ma") or {}).get("model_asset_identity", {})),
+        "model_asset_identity": copy_json((latest.get("agents", {}).get("ma") or {}).get("model_asset_identity", {})),
         "model_asset_identities": asset_identities, "reference_context_hash": reference_context_hash,
         "runtime_identity": runtime_identity, "runtime_code_hash": runtime_identity["code_sha256"],
-        "model_gate": copy.deepcopy(latest.get("model_resolution", {}).get("predictive_gate") or {"passed": False}),
+        "model_gate": copy_json(latest.get("model_resolution", {}).get("predictive_gate") or {"passed": False}),
         "publication_allowed": False, "source_context_hash": source_context_hash,
         "pricing_assumptions": {"reference_price": "last_observed_signal_day_close", "reference_is_fill": False,
             "scope": "analysis_reference", "account_simulated": False},

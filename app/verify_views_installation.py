@@ -61,7 +61,7 @@ def navigation_probe(html):
         for key in ('light-sim-form','light-saved','light-accounts-state','light-results','light-daily')), 'account controls outside watchlist')
     require(below('light-predict-form','view-simulation') and below('light-training-panel','view-simulation'), 'prediction/model controls missing')
     require(all(below(key,'light-prediction') for key in ('light-history-window','light-history-start','light-prediction-chart')), 'history controls missing')
-    require(all(below(key,'view-analysis') for key in ('layer-method','layer-sources','analysis-prediction')), 'method/source layers missing')
+    require(all(below(key,'view-analysis') for key in ('layer-signals','layer-sources','layer-ict','analysis-prediction')), 'method/source layers missing')
     require(below('board-method-panel','view-scan'), 'board method panel missing')
     return dict(status='passed', accounts_in_watchlist=True, simulation_in_watchlist=True,
         prediction_history_controls=True, separate_method_source_layers=True, board_method_panel=True)

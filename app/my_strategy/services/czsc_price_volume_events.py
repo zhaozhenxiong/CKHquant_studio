@@ -6,10 +6,10 @@ No completed-history chart or CZSC/MA signal is consumed here.
 """
 from __future__ import annotations
 
-import copy
-
 import numpy as np
 import pandas as pd
+
+from my_strategy.services.czsc_trend_support import copy_json
 
 WYCKOFF_EVENT_VERSION = "causal_price_volume_events"
 DEFAULT_EVENT_CONFIG = {
@@ -78,7 +78,7 @@ def detect_wyckoff_events(raw, metrics, eligible, config=None, *, resume_state=N
     last_event = None
     state = "unknown"
     if resume_state:
-        pending=copy.deepcopy(resume_state['pending']);last_event=copy.deepcopy(resume_state['last_event']);state=resume_state['state']
+        pending=copy_json(resume_state['pending']);last_event=copy_json(resume_state['last_event']);state=resume_state['state']
     for i in range(start_index,n):
         if (i-start_index)%32==0 and cancel_check:
             if hasattr(cancel_check,'check'):cancel_check.check()

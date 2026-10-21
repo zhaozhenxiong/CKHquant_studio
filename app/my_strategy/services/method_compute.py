@@ -8,10 +8,10 @@ from copy import deepcopy
 def source_workers(requested=None, *, population=None):
     """Reserve coordinator capacity; never fan one stock out more than once."""
     if requested is None:
-        workers = min(8, max(1, (os.cpu_count() or 2) - 2))
+        workers = min(16, max(1, (os.cpu_count() or 2) - 2))
     else:
-        if isinstance(requested, bool) or int(requested) != requested or not 1 <= requested <= 12:
-            raise ValueError('CPU preparation workers must be an integer from 1 to 12')
+        if isinstance(requested, bool) or int(requested) != requested or not 1 <= requested <= 16:
+            raise ValueError('CPU preparation workers must be an integer from 1 to 16')
         workers = int(requested)
     return min(workers, max(1, population)) if population is not None else workers
 

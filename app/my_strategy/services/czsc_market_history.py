@@ -162,7 +162,8 @@ def stock_facts(symbol, dates, *, overlay=None, failure=None, sector=None, name=
         fills[_day(fill["date"])].add(fill.get("action", fill.get("side")))
     pack = overlay.get("native_pack") or {}
     evaluations = {_day(row["date"]): row for row in pack.get("evaluations", [])}
-    raw_events = pack.get("wyckoff_events", overlay.get("wyckoff_events", []))
+    raw_events = [*pack.get("wyckoff_events", overlay.get("wyckoff_events", [])),
+                  *pack.get("ict_events", overlay.get("ict_events", []))]
     new_by_day = defaultdict(dict)
     # The first visible clock, rather than a pattern's retrospective anchor,
     # determines which session receives this event. Deduplicate its original ID.
@@ -254,7 +255,7 @@ def stock_facts(symbol, dates, *, overlay=None, failure=None, sector=None, name=
             "analysis_mode": "reference" if reference else "backtest", "reference_only": reference,
             "account_scope": "none" if reference else "research_simulation",
             "sector": sector["name"], "price_available": available,
-            "input_available": available and any((agents.get(source) or {}).get("status") == "scored" for source in ("ma", "structure", "wyckoff")),
+            "input_available": available and any((agents.get(source) or {}).get("status") == "scored" for source in ("ma", "structure", "wyckoff", "ict")),
             "model_scored": probability_scored, "probability_scored": probability_scored,
             "risk_geometry_available": risk_available, "reference_increase_eligible": increase_eligible,
             "quality_status": quality_status, "high_return_probability": _number(quality.get("probability")) if available and quality_status in {"scored_passed", "scored_rejected"} else None,

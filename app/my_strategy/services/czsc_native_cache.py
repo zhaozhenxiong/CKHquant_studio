@@ -29,7 +29,14 @@ from my_strategy.core.paths import DATA_ROOT
 CACHE_FORMAT = 'native_structure_cache'
 CACHE_VERSION = 1
 DATABASE_VERSION = 2
-_OUTPUT_KEYS = {'events', 'evaluations', 'wyckoff_events', 'auxiliary_evaluations',
+# Healthy steady state is ~1G per daily identity generation; 16G retains weeks
+# of generations while preventing the historical ~92G unbounded accumulation.
+# Override with KHQUANT_NATIVE_STRUCTURE_QUOTA_BYTES.
+DEFAULT_QUOTA_BYTES = 16 * 1024 ** 3
+_GC_INTERVAL_SECONDS = 3600.0
+_ORPHAN_GRACE_SECONDS = 3600.0
+_gc_state = {'last_monotonic': 0.0}
+_OUTPUT_KEYS = {'events', 'evaluations', 'wyckoff_events', 'ict_events', 'auxiliary_evaluations',
                 'calendar_provenance', 'version', 'config_hash', 'schema_hash', 'semantics'}
 _RAW_KEYS = ('symbol', 'raw_sha256', 'raw_content_sha256', 'raw_series_hash', 'raw_columns',
              'raw_attrs', 'raw_rows', 'raw_data_start', 'data_end')
@@ -360,7 +367,8 @@ def _inspect_blobs(identity, features_blob, native_blob):
     for key in ('evaluations', 'auxiliary_evaluations'):
         if [x.get('date') for x in pack[key] if isinstance(x, dict)] != expected_dates:
             raise ValueError('native cache native evaluation causal dates mismatch')
-    if not isinstance(pack['events'], list) or not isinstance(pack['wyckoff_events'], list):
+    if (not isinstance(pack['events'], list) or not isinstance(pack['wyckoff_events'], list)
+            or not isinstance(pack['ict_events'], list)):
         raise ValueError('native cache native events schema mismatch')
     return {'rows': len(frame), 'feature_columns': list(frame.columns),
             'parquet_schema': str(parquet.schema_arrow), 'native_version': pack['version'],
@@ -518,4 +526,108 @@ class NativeStructureCache:
         result = self.lookup(identity)
         if (result.features_blob != features_blob or result.native_blob != native_blob or result.metadata != metadata):
             raise ValueError('native cache equivalent input produced different output; existing entry preserved')
+        self._maybe_gc()
         return result
+
+    def _maybe_gc(self):
+        now = time.monotonic()
+        if now - _gc_state['last_monotonic'] < _GC_INTERVAL_SECONDS:
+            return
+        _gc_state['last_monotonic'] = now
+        self.gc()
+
+    def gc(self, *, quota_bytes=None, orphan_grace_seconds=_ORPHAN_GRACE_SECONDS):
+        """Evict oldest entries until the store is within quota; sweep orphans.
+
+        Eviction is rows-first inside one transaction, then unreferenced
+        object files are unlinked: a crash can only leave reclaimable orphan
+        objects, never dangling index rows. Materialized run directories hold
+        their own hard links, so dropping the cache's alias never destroys a
+        run snapshot; shared objects survive until their last index row goes.
+        Identity changes with every daily raw append, so oldest-first (FIFO)
+        eviction drops exactly the entries future lookups can never hit.
+        """
+        if quota_bytes is None:
+            quota_bytes = int(os.environ.get('KHQUANT_NATIVE_STRUCTURE_QUOTA_BYTES')
+                              or DEFAULT_QUOTA_BYTES)
+        rows = self.connection.execute('''SELECT e.cache_key,length(e.features_blob),length(e.native_blob),
+            f.features_path,f.native_path FROM native_structure_entries e
+            LEFT JOIN native_structure_files f USING(cache_key)
+            ORDER BY e.created_at ASC, e.cache_key ASC''').fetchall()
+        file_sizes: dict[str, int] = {}
+
+        def size_of(path):
+            if path not in file_sizes:
+                try:
+                    file_sizes[path] = Path(path).stat().st_size
+                except OSError:
+                    file_sizes[path] = 0
+            return file_sizes[path]
+
+        total = 0
+        counted: set[str] = set()
+        refcount: dict[str, int] = {}
+        for _, features_bytes, native_bytes, features_path, native_path in rows:
+            total += (features_bytes or 0) + (native_bytes or 0)
+            for path in (features_path, native_path):
+                if not path:
+                    continue
+                refcount[path] = refcount.get(path, 0) + 1
+                if path not in counted:
+                    counted.add(path)
+                    total += size_of(path)
+        evicted = freed = 0
+        if total > quota_bytes:
+            target = quota_bytes * 0.9
+            for key, features_bytes, native_bytes, features_path, native_path in rows:
+                if total <= target:
+                    break
+                paths = [path for path in (features_path, native_path) if path]
+                # An entry whose objects are still shared frees nothing when
+                # evicted; keep it rather than destroy a useful cache row.
+                freeable = (features_bytes or 0) + (native_bytes or 0) + sum(
+                    size_of(path) for path in paths if refcount.get(path, 0) <= 1)
+                if not freeable:
+                    continue
+                with self.connection:
+                    self.connection.execute('DELETE FROM native_structure_files WHERE cache_key=?', (key,))
+                    self.connection.execute('DELETE FROM native_structure_entries WHERE cache_key=?', (key,))
+                evicted += 1
+                freed += (features_bytes or 0) + (native_bytes or 0)
+                total -= (features_bytes or 0) + (native_bytes or 0)
+                for path in paths:
+                    refcount[path] -= 1
+                    if refcount[path] > 0:
+                        continue
+                    counted.discard(path)
+                    size = size_of(path)
+                    try:
+                        _unlink_native_file(Path(path))
+                    except OSError:
+                        continue
+                    freed += size
+                    total -= size
+        swept = 0
+        grace_cutoff = time.time() - orphan_grace_seconds
+        referenced = {path for row in self.connection.execute(
+            'SELECT features_path,native_path FROM native_structure_files') for path in row if path}
+        if self.object_root.is_dir():
+            for path in self.object_root.glob('*/*'):
+                try:
+                    if not path.is_file() or str(path) in referenced:
+                        continue
+                    stat_result = path.stat()
+                    if stat_result.st_mtime > grace_cutoff:
+                        continue
+                    _unlink_native_file(path)
+                    swept += stat_result.st_size
+                except OSError:
+                    continue
+            for shard in self.object_root.iterdir():
+                try:
+                    if shard.is_dir() and not any(shard.iterdir()):
+                        shard.rmdir()
+                except OSError:
+                    pass
+        return {'evicted_entries': evicted, 'freed_bytes': freed, 'swept_orphan_bytes': swept,
+                'kept_bytes': total, 'quota_bytes': quota_bytes}

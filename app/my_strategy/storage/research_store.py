@@ -545,4 +545,18 @@ class ResearchStore:
                     self.connection.execute("DELETE FROM objects WHERE sha256=?", (row["sha256"],))
                     self.connection.execute("UPDATE gc_journal SET state='deleted',completed_at=?,error=NULL WHERE id=?", (self.clock(), row["id"]))
                     report["deleted_bytes"] += obj[0] if obj else 0
+            self._rmdir_empty_shards()
         return report
+
+    def _rmdir_empty_shards(self):
+        """GC leaves no empty shard directories behind."""
+        with os.scandir(self.objects) as shards:
+            for shard in shards:
+                if len(shard.name) != 2 or any(c not in '0123456789abcdef' for c in shard.name):
+                    continue
+                if shard.is_symlink() or not shard.is_dir(follow_symlinks=False):
+                    continue
+                try:
+                    os.rmdir(shard.path)  # only succeeds when the shard is empty
+                except OSError:
+                    pass

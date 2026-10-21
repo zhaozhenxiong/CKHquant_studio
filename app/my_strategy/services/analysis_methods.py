@@ -242,9 +242,12 @@ def compute_lock(light):
 
 
 def target_date(light, spec):
-    from my_strategy.adapters.czsc_adapter import latest_market_date, date_cutoff
+    from my_strategy.adapters.czsc_adapter import covered_market_date, date_cutoff
     dates, calendar = light.calendar()
-    latest = latest_market_date(spec.get('end'), db_path=light.raw_db)
+    # Coverage-aware target: a single-stock update must not lift the whole
+    # method scan onto a day the rest of the market does not have.
+    coverage = covered_market_date(spec.get('end'), db_path=light.raw_db)
+    latest = (coverage or {}).get('date')
     cutoffs = [date_cutoff(str(value)) for value in (latest, spec.get('end'), spec.get('as_of')) if value]
     if not cutoffs: raise ValueError('没有可用行情截止日期')
     cutoff = min(cutoffs)
@@ -252,7 +255,7 @@ def target_date(light, spec):
     if not eligible: raise ValueError('截止时点之前没有核验交易日')
     day = eligible[-1]
     if spec.get('start') and str(spec['start']) > day: raise ValueError('开始日期晚于可用行情截止日')
-    return day, calendar
+    return day, calendar, coverage
 
 
 def freeze_method(light, spec, day):
@@ -393,7 +396,7 @@ def _structure_chart(light, spec, day, calendar, prepared, raw_identity):
 
 
 def analyze_method(light, spec):
-    day, calendar = target_date(light, spec)
+    day, calendar, _coverage = target_date(light, spec)
     stop = Stop(time.monotonic() + float(spec.get('budget_seconds', 300)))
     with compute_lock(light):
         raw_identity = database_identity(light)
@@ -445,7 +448,7 @@ def scan_methods(light, result_store, spec, *, progress=None, check_cancel=None,
         # Resume the original fixed end date even when the caller omitted end and
         # newer market bars are now present. Identity checks still reject changes.
         timing.check_initialization()
-        day, calendar = target_date(light, spec)
+        day, calendar, target_coverage = target_date(light, spec)
         timing.check_initialization()
         if not selected:
             selected = [s for s in names if s.endswith('.SH') and s.startswith('6') or s.endswith('.SZ') and s.startswith(('0', '3'))]
@@ -491,6 +494,7 @@ def scan_methods(light, result_store, spec, *, progress=None, check_cancel=None,
                     'method_context': frozen['context'], 'request': spec, 'frozen_identity': identity,
                     'population': selected, 'parent_scan_id': spec.get('resume_scan_id'),
                     'data_end': day, 'as_of': day, 'data_range': {'start': spec.get('start'), 'end': day, 'requested_end': spec.get('end')},
+                    'data_coverage': target_coverage,
                     'coverage': {'requested': len(selected), 'success': success, 'successful': success,
                                  'failed': failed, 'deferred': deferred, 'unavailable': unavailable,
                                  'evaluated': len(completed), 'complete': deferred == 0},

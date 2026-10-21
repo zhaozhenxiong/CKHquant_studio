@@ -36,8 +36,8 @@ def valid_probe():
         'incremental_source':{},'simulation_ledger':{},'v101':v101_evidence()}
 
 
-def test_shipped_primary_navigation_has_five_actual_views():
-    html=(Path(installation.__file__).parent/'my_strategy/web_dashboard/static/index.html').read_text()
+def test_shipped_primary_navigation_has_six_actual_views():
+    html=(Path(installation.__file__).parent/'my_strategy/web_dashboard/static/index.html').read_text(encoding='utf-8')
     assert installation.verify_primary_navigation(html)==list(installation.PRIMARY_PAGES)
     with pytest.raises(RuntimeError,match='navigation'):
         installation.verify_primary_navigation(html.replace('data-route="simulation"','data-route="training"'))
@@ -45,7 +45,7 @@ def test_shipped_primary_navigation_has_five_actual_views():
         installation.verify_primary_navigation(html.replace('id="light-score-variant"','id="missing"'))
     with pytest.raises(RuntimeError,match='navigation'):
         installation.verify_primary_navigation('<html><body>ordinary fallback</body></html>')
-    for before, after in [('value="structure_kronos_ma_l2"', 'value="missing"'),
+    for before, after in [('value="ma_trend_v1"', 'value="missing"'),
                           ('id="task-history-panel"', 'id="missing"')]:
         with pytest.raises(RuntimeError, match='controls'):
             installation.verify_primary_navigation(html.replace(before, after))

@@ -79,9 +79,11 @@ const row={date:'2026-09-15',agents:{
   high_return:{kind:'model_probability',status:'risk_blocked',evaluation_status:'risk_blocked',probability:null,threshold:.10,
     reason_codes:['risk_stop_distance_outside_contract']}}};
 const before=JSON.stringify(row),html=ui.agentsHtml(row);
-assert.equal(JSON.stringify(row),before);assert.equal((html.match(/<details open data-agent-details=/g)||[]).length,4);
+assert.equal(JSON.stringify(row),before);assert.equal((html.match(/<details open data-agent-details=/g)||[]).length,5);
 assert.equal((html.match(/<summary>评分目标与模型身份/g)||[]).length,2);
-assert.equal((html.match(/<summary>规则口径与数据身份/g)||[]).length,2);
+assert.equal((html.match(/<summary>规则口径与数据身份/g)||[]).length,3);
+assert(html.includes('ICT 流动性'));assert(html.includes('当时因果 ICT 流动性清扫'));
+assert(html.includes('本日规则输入核验状态未提供'),'a missing ICT agent stays explicitly unavailable');
 assert(!/<summary>[^<]*<\/summary><\/details>/.test(html));
 assert(html.includes('schema-hash'));assert(html.includes('source-hash'));assert(html.includes('训练完成：2026-10-12'));
 assert(html.includes('历史重建评分'));assert(html.includes('冻结交易日窗口内的上涨／下跌／中性方向'));

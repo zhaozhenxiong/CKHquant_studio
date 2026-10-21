@@ -74,7 +74,7 @@ def test_workbench_crosshair_pin_profile_and_history_loading_use_current_evidenc
     run_js(r'''
 const fs=require('fs'),vm=require('vm'),path=require('path'),assert=require('node:assert/strict');
 const root=process.argv[1];const ui=require(path.join(root,'chart_evidence.js'));
-global.KHQuantMarkers=require(path.join(root,'chart_markers.js'));require(path.join(root,'wyckoff_markers.js'));
+global.KHQuantMarkers=require(path.join(root,'chart_markers.js'));require(path.join(root,'wyckoff_markers.js'));require(path.join(root,'ict_markers.js'));
 const elements=new Map();function newElement(tag='div') {return {tag,dataset:{},style:{},checked:true,hidden:false,disabled:false,
   clientWidth:145,clientHeight:450,offsetWidth:460,offsetHeight:500,value:'',textContent:'',innerHTML:'',children:[],attributes:{},listeners:{},
   getBoundingClientRect:()=>({left:20,top:180}),addEventListener(key,callback){this.listeners[key]=callback;},

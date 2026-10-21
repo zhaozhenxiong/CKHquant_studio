@@ -124,6 +124,26 @@ def test_unified_provider_uses_source_specific_rate_limits():
     assert limiter.per_seconds == 1
 
 
+def test_unified_fetch_preserves_provider_provenance_over_runtime_key(monkeypatch):
+    """Runtime source keys (fuyao) must not overwrite bar-level provenance (fuyao_unadjusted_v1)."""
+    frame = pd.DataFrame({"date": pd.to_datetime(["2024-09-02"]), "close": [10.5], "source": ["fuyao_unadjusted_v1"]})
+    provider = DummyProvider(name="fuyao")
+    monkeypatch.setattr(provider, "fetch_daily", lambda **kwargs: ProviderResult(True, frame, "fuyao_unadjusted_v1", ""))
+    unified = UnifiedDataProvider(config={"data_sources": {"primary": "fuyao"}}, providers=[provider])
+    result = unified.fetch_daily("000001.SZ", "2024-09-02", "2024-09-02")
+    assert result.ok and result.source == "fuyao_unadjusted_v1"
+
+
+def test_unified_fetch_falls_back_to_runtime_key_only_when_provenance_empty(monkeypatch):
+    frame = pd.DataFrame({"date": pd.to_datetime(["2024-09-02"]), "close": [10.5]})
+    provider = DummyProvider(name="dummy")
+    monkeypatch.setattr(provider, "fetch_daily", lambda **kwargs: ProviderResult(True, frame, "", ""))
+    unified = UnifiedDataProvider(config={"data_sources": {"primary": "dummy"}}, providers=[provider])
+    result = unified.fetch_daily("000001.SZ", "2024-09-02", "2024-09-02")
+    assert result.ok and result.source == "dummy"
+
+
+
 def test_provider_result_dataclass():
     result = ProviderResult(True, pd.DataFrame({"x": [1]}), "dummy", "")
     assert result.ok is True

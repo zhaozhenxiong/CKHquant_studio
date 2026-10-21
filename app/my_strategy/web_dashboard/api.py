@@ -2,21 +2,87 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from datetime import date
+import gzip
 import hashlib
+import os
 from pathlib import Path
 import re
 import threading
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from starlette.responses import Response
 
 router = APIRouter(prefix="/api")
 _SUBMISSION_FALLBACK = threading.Lock()
 _ACTIVE_COMPUTE = frozenset({'queued', 'running', 'cancelling'})
+
+
+# Rendered-body memo for analysis previews. A preview identity freezes every
+# causal input (request, raw vintage, calendar, strategy/engine/code, model
+# run), so the response bytes of a store hit are immutable too. The first hit
+# renders once and memoizes; repeat views skip the store read plus the full
+# re-serialization (~0.8s on a 13MB payload). Bodies are gzip'd; the layer is
+# in-process, bounded, and keyed by the stored preview_id, so it can never
+# outlive the identity it renders. 0 disables it.
+_PREVIEW_BODY_MEMO: "OrderedDict[str, bytes]" = OrderedDict()
+
+
+def _preview_body_capacity() -> int:
+    try:
+        return int(os.environ.get("KHQUANT_ANALYSIS_PREVIEW_BODY_ENTRIES", "6"))
+    except ValueError:
+        return 6
+
+
+def _preview_body_get(preview_id: str) -> bytes | None:
+    body = _PREVIEW_BODY_MEMO.get(preview_id)
+    if body is None:
+        return None
+    if _preview_body_capacity() <= 0:
+        _PREVIEW_BODY_MEMO.pop(preview_id, None)
+        return None
+    _PREVIEW_BODY_MEMO.move_to_end(preview_id)
+    return gzip.decompress(body)
+
+
+def _preview_body_put(preview_id: str, body: bytes) -> None:
+    capacity = _preview_body_capacity()
+    if capacity <= 0:
+        return
+    _PREVIEW_BODY_MEMO[preview_id] = gzip.compress(body, compresslevel=1)
+    _PREVIEW_BODY_MEMO.move_to_end(preview_id)
+    while len(_PREVIEW_BODY_MEMO) > capacity:
+        _PREVIEW_BODY_MEMO.popitem(last=False)
+
+
+def _analysis_response(viewed):
+    """Serialize an analysis response without the jsonable re-walk.
+
+    Analysis payloads leave _json already canonical, so JSONResponse renders
+    byte-identical output to the jsonable_encoder path while skipping its
+    full-tree walk (~0.35s on a 13MB payload). Repeat preview views are served
+    the memoized hit-variant body; the memo is only ever filled from a real
+    store hit, so bytes always come from the store round trip exactly as
+    before.
+    """
+    if isinstance(viewed, dict):
+        preview_id = viewed.get("preview_id")
+        if isinstance(preview_id, str) and preview_id:
+            body = _preview_body_get(preview_id)
+            if body is not None:
+                return Response(content=body, media_type="application/json")
+            current = JSONResponse(viewed).body
+            if viewed.get("reused") is True:
+                _preview_body_put(preview_id, current)
+            return Response(content=current, media_type="application/json")
+    return JSONResponse(viewed)
 
 
 @contextmanager
@@ -87,6 +153,44 @@ def _structure_preview_identity(spec, settings):
                base.parent/'services'/'czsc_analysis.py']
     return {'kind':'structure_analysis_preview_v2',
         'request':spec.model_dump(mode='json',exclude_none=True),
+        'raw_prefix_sha256':raw.attrs['data_version'],
+        'calendar':{'run_id':calendar_id,'sha256':stable_hash(dates)},
+        'strategy':settings,'structure':structure_identity(),
+        'adapter_code':{path.name:hashlib.sha256(path.read_bytes()).hexdigest() for path in sources}}
+
+
+def _research_preview_identity(spec, settings):
+    """Request-config-keyed identity for reference (research) analyses.
+
+    Unlike the legacy result-hash identity (which could only dedupe storage
+    after a full ~40s recompute), this is built BEFORE calculation from every
+    causal input: request fields, raw series vintage, verified calendar,
+    strategy/engine/code identities and the effective reference model run.
+    A cache hit therefore skips computation entirely; a miss stores under the
+    same key after a fresh-input recheck.
+    """
+    from my_strategy.adapters.czsc_adapter import load_bars
+    from my_strategy.core.run_context import stable_hash
+    from my_strategy.services.czsc_trend_support import _calendar
+    from my_strategy.services.light_research import structure_identity
+    from my_strategy.services.reference_training import active_reference_run_id
+    raw = load_bars(spec.symbol, end=spec.end, as_of=spec.as_of)
+    dates, calendar_id = _calendar(spec.calendar_run_id)
+    base = Path(__file__).parent
+    sources = [base/'api.py', base/'trend_strategy.py', base/'chart_evidence_trend.py', base/'structure_projection.py',
+               base.parent/'services'/'czsc_trend_runtime.py',
+               base.parent/'services'/'czsc_trend_support.py',
+               base.parent/'services'/'czsc_analysis.py',
+               base.parent/'services'/'reference_runtime.py',
+               base.parent/'services'/'reference_model.py',
+               base.parent/'services'/'reference_training.py',
+               base.parent/'services'/'czsc_native_evidence.py',
+               base.parent/'services'/'czsc_ict_events.py',
+               base.parent/'services'/'czsc_market_features.py',
+               base.parent/'services'/'czsc_market_history.py']
+    return {'kind':'reference_analysis_preview_v1',
+        'request':spec.model_dump(mode='json',exclude_none=True),
+        'model_run_id':spec.model_run_id or active_reference_run_id(),
         'raw_prefix_sha256':raw.attrs['data_version'],
         'calendar':{'run_id':calendar_id,'sha256':stable_hash(dates)},
         'strategy':settings,'structure':structure_identity(),
@@ -186,7 +290,7 @@ class TaskSpec(MethodFields):
     start: date | None = None
     end: date | None = None
     device: str | None = None
-    cpu_workers: int | None = Field(default=None, ge=1, le=16, strict=True)
+    cpu_workers: int | None = Field(default=None, ge=1, le=24, strict=True)
     batch_size: int | None = Field(default=None, ge=1, le=128, strict=True)
     research: bool = Field(default=True, strict=True)
     model_family: Literal['current'] = 'current'
@@ -198,6 +302,8 @@ class TaskSpec(MethodFields):
     usage_mode: Literal['forward', 'historical'] = 'historical'
     model_policy: Literal['auto', 'pinned'] = 'auto'
     resume_scan_id: str | None = Field(default=None, pattern=r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,179}$')
+    # None=自动（仅全市场扫描联动板块计算）；显式 true/false 强制开关。
+    link_boards: bool | None = None
     _identity = field_validator('model_run_id', 'model_fold', 'calendar_run_id')(AnalysisRequest.identity.__func__)
     _device = field_validator('device')(AnalysisRequest.compute_device.__func__)
 
@@ -213,8 +319,8 @@ class TaskSpec(MethodFields):
         if self.analysis_method is not None:
             self.research = self.analysis_method == 'legacy_reference'
         if self.analysis_method in {'structure_kronos', 'structure_kronos_ma_mlp', 'structure_kronos_ma_l2'}:
-            if self.cpu_workers is not None and self.cpu_workers > 12:
-                raise ValueError('组合方法CPU准备进程最多12个')
+            if self.cpu_workers is not None and self.cpu_workers > 16:
+                raise ValueError('组合方法CPU准备进程最多16个')
             if (self.model_run_id or self.model_fold or self.consensus_config is not None or self.consensus_version
                     or self.calendar_run_id or self.model_policy != 'auto'):
                 raise ValueError('组合方法不能使用历史参考模型检查点或参数')
@@ -248,6 +354,8 @@ class TaskRequest(BaseModel):
         self.spec.analysis_mode = expected_mode
         if self.kind == 'update' and (self.spec.analysis_method or self.spec.resume_scan_id):
             raise ValueError('更新行情不接受扫描方法或续算参数')
+        if self.kind == 'update' and self.spec.link_boards is not None:
+            raise ValueError('更新行情不接受板块联动开关；每日同步已自动联动板块')
         if self.kind == 'scan' and self.spec.start is None and not self.spec.resume_scan_id:
             self.spec.start = date(2026, 1, 1)
             self.spec.dates()
@@ -453,8 +561,9 @@ async def analysis(spec: AnalysisRequest, request: Request):
         preview_identity = None
         from my_strategy.services.analysis_methods import COMBINED, request_context
         combined = spec.analysis_method in COMBINED
-        if not spec.save and not spec.research and not combined:
-            preview_identity = _structure_preview_identity(spec, settings)
+        if not spec.save and not combined:
+            preview_identity = (_research_preview_identity(spec, settings) if spec.research
+                                else _structure_preview_identity(spec, settings))
             cached = request.app.state.light.store.get(preview_identity, namespace='analysis_previews')
             if cached:
                 return {**cached, 'reused':True}
@@ -492,8 +601,11 @@ async def analysis(spec: AnalysisRequest, request: Request):
             run_config["entry_plan_config_hash"] = result["research"]["entry_plan_config_hash"]
         if not spec.save:
             from my_strategy.core.run_context import stable_hash
-            if preview_identity is not None and preview_identity != _structure_preview_identity(spec, settings):
-                raise ValueError('分析期间行情、日历或代码已改变，请重试')
+            if preview_identity is not None:
+                fresh_identity = (_research_preview_identity(spec, settings) if spec.research
+                                  else _structure_preview_identity(spec, settings))
+                if preview_identity != fresh_identity:
+                    raise ValueError('分析期间行情、日历或代码已改变，请重试')
             identity = preview_identity or {"kind":"analysis_preview_v1", "config":run_config,
                                            "result_sha256":stable_hash(result)}
             store = request.app.state.light.store
@@ -516,7 +628,7 @@ async def analysis(spec: AnalysisRequest, request: Request):
             return calculate_guarded()
     result = await asyncio.to_thread(calculate)
     from my_strategy.services.method_display import with_method_view
-    return with_method_view(result)
+    return _analysis_response(with_method_view(result))
 
 
 @router.get("/tasks")

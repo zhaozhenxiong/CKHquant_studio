@@ -49,18 +49,19 @@ element('scan-search').value='东诚';workbench.renderScan();
 assert(element('scan-rows').innerHTML.includes('002675.SZ'));
 assert(!element('scan-rows').innerHTML.includes('000016.SZ'));
 await workbench.analyzeSymbol('002675.SZ','2026-10-12',workbench.state.scan);
-assert.equal(lastAnalysisQuery.model_run_id,'final-360');
-assert.equal(lastAnalysisQuery.calendar_run_id,'verified-calendar');
-assert.equal(lastAnalysisQuery.consensus_version,version);
+assert.equal(lastAnalysisQuery.research,true);assert.equal(lastAnalysisQuery.analysis_method,'legacy_reference');
+assert.equal(lastAnalysisQuery.model_family,'current');assert.equal(lastAnalysisQuery.consensus_version,'reference_position_v1');
+assert.equal(lastAnalysisQuery.usage_mode,'historical');assert.equal(lastAnalysisQuery.model_policy,'auto');
+assert.equal('model_run_id' in lastAnalysisQuery,false);assert.equal('calendar_run_id' in lastAnalysisQuery,false);
+assert.equal('consensus_config' in lastAnalysisQuery,false);
 assert.equal('account_start' in lastAnalysisQuery,false);
 assert.equal('account_initial_cash' in lastAnalysisQuery,false);
 assert.equal(lastAnalysisQuery.as_of,'2026-10-12');
-assert.deepEqual(lastAnalysisQuery.consensus_config,scan.consensus_config);
 assert.equal(scan.rows[0].account_context.account_id,'research:real-held-prefix');
 ''')
 
 
-def test_partial_saved_request_keeps_compact_top_level_model_and_pinned_policy():
+def test_partial_saved_request_drills_with_fixed_reference_context():
     run_js(SCAN + r'''
 scan.request={start:'2026-01-01',research:true,model_family:'current',model_run_id:'final-360'};
 scan.account_start='2021-01-01';scan.account_initial_cash=150000;
@@ -70,12 +71,14 @@ scan.rows=scan.rows.slice(0,1);
 scan.rows[0].account_context={account_id:'research:custom-real-prefix',account_start:scan.account_start,
  initial_cash:scan.account_initial_cash,model_identity:{model_run_id:'final-360',model_policy:'pinned',model_fold:'trend_2025Q2'}};
 await workbench.analyzeSymbol('002675.SZ','2026-10-12',scan);
+assert.equal(lastAnalysisQuery.start,'2026-01-01','saved window start still restores the display interval');
+assert.equal(lastAnalysisQuery.research,true);assert.equal(lastAnalysisQuery.analysis_method,'legacy_reference');
+assert.equal(lastAnalysisQuery.model_family,'current');assert.equal(lastAnalysisQuery.consensus_version,'reference_position_v1');
+assert.equal(lastAnalysisQuery.usage_mode,'historical');assert.equal(lastAnalysisQuery.model_policy,'auto');
+assert.equal('model_run_id' in lastAnalysisQuery,false);assert.equal('model_fold' in lastAnalysisQuery,false);
+assert.equal('calendar_run_id' in lastAnalysisQuery,false);assert.equal('consensus_config' in lastAnalysisQuery,false);
 assert.equal('account_start' in lastAnalysisQuery,false);
 assert.equal('account_initial_cash' in lastAnalysisQuery,false);
-assert.equal(lastAnalysisQuery.calendar_run_id,'verified-calendar');
-assert.equal(lastAnalysisQuery.model_policy,'pinned');
-assert.equal(lastAnalysisQuery.model_fold,'trend_2025Q2');
-assert.deepEqual(lastAnalysisQuery.consensus_config,scan.consensus_config);
 ''')
 
 

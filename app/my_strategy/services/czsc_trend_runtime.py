@@ -1,7 +1,6 @@
 """Causal account-free references and explicit research Broker simulation."""
 from __future__ import annotations
 
-import copy
 import json
 import os
 from collections import Counter
@@ -10,6 +9,7 @@ from pathlib import Path
 import pandas as pd
 
 from my_strategy.core.paths import ARTIFACT_RUNS_ROOT, MY_STRATEGY_ROOT
+from my_strategy.services.czsc_trend_support import copy_json
 from my_strategy.core.run_context import stable_hash
 from my_strategy.services.czsc_trend_contracts import (STRATEGY_ID, DISPLAY_NAME,
     TRAINING_POPULATION, ATTEMPT_IDENTITY, ECONOMIC_GROUP_IDENTITY, strategy_config)
@@ -49,7 +49,7 @@ def _source_reference_point(event, row):
         return None
     if event["source"] == "ma" and row["agents"]["ma"].get("status") != "scored":
         return None
-    point = copy.deepcopy(event)
+    point = copy_json(event)
     source = event["source"]
     point.update(date=row["date"], signal_date=row["date"], reference_layer="source",
         reference_only=True, analysis_mode="reference", account_scope="none",
@@ -57,7 +57,7 @@ def _source_reference_point(event, row):
         reference_price=row["reference_price"], reference_price_date=row["date"],
         reference_price_source="signal_day_close", consensus_action=row["direction"],
         consensus_qualified=row["direction"] == event["side"],
-        consensus_reason_codes=copy.deepcopy(row.get("reason_codes", [])),
+        consensus_reason_codes=copy_json(row.get("reason_codes", [])),
         source_label={"ma": "均线 ML", "structure": "结构", "wyckoff": "量价"}[source])
     return point
 
@@ -158,7 +158,7 @@ def _reference_risk_plan(row, bars, index, native, cfg):
         "risk_budget_fraction": params["risk_fraction"], "risk_position_cap_fraction": cap,
         "max_position_fraction": cfg["account"]["max_weight"],
         "min_stop_distance_fraction": params["min_risk_fraction"], "max_stop_distance_fraction": params["max_stop_distance"],
-        "source_boundaries": boundaries, "source_event_ids": copy.deepcopy(original_plan["source_event_ids"])
+        "source_boundaries": boundaries, "source_event_ids": copy_json(original_plan["source_event_ids"])
             if original_plan else sorted(item["event_id"] for item in boundaries if item["event_id"]),
         "original_buy_plan_id": original_plan["plan_id"] if original_plan else None,
         "original_buy_plan_hash": stable_hash(original_plan) if original_plan else None,
@@ -279,14 +279,14 @@ def _reference_position(row, risk, *, current_position_fraction=None,
         "target_position_fraction": target, "risk_position_cap_fraction": risk["risk_position_cap_fraction"],
         "exposure_cap_fraction": 0. if reduce else risk["risk_position_cap_fraction"],
         "stop_price": risk["stop_price"], "invalidation_price": risk["invalidation_price"],
-        "reference_price_band": copy.deepcopy(risk["reference_price_band"]),
+        "reference_price_band": copy_json(risk["reference_price_band"]),
         "risk_budget_fraction": risk["risk_budget_fraction"], "current_position_fraction": current,
         "current_position_basis": "manual_comparison_input" if current is not None else None,
         "current_position_is_historical_inventory": False,
         "comparison_scope": "hypothetical_reference_on_basis_date",
         "change_fraction": target - current if target is not None and current is not None else None,
         "quality_status": quality_status, "reference_quality_probability": probability,
-        "reference_quality_identity": copy.deepcopy(identity), "reference_population_hash": population_hash,
+        "reference_quality_identity": copy_json(identity), "reference_population_hash": population_hash,
         "reference_quality_qualification_hash": qualification_hash,
         "reference_quality_threshold": c["high_return_threshold"],
         "reference_buy_total_score": total, "reference_buy_total_threshold": c["buy_total_threshold"],
@@ -338,7 +338,7 @@ def legacy_reference_overlay(features, calendar, *, model_run_id=None, model_fol
     pack = build_native_evidence(frame, cfg, market_dates=calendar)
     frame = bind_trend_inputs(pack["frame"], calendar)
     frame["date"] = pd.to_datetime(frame.date).dt.strftime("%Y-%m-%d")
-    bundles = copy.deepcopy((report or {}).get("trend_bundles", []))
+    bundles = copy_json((report or {}).get("trend_bundles", []))
     if use_models and model_fold:
         if report is None:
             raise ValueError("固定检查点需要完整模型")
@@ -368,9 +368,9 @@ def legacy_reference_overlay(features, calendar, *, model_run_id=None, model_fol
     observed_bars = frame.to_dict("records")
     native_days = {str(value["date"])[:10]: value for value in pack.get("evaluations", [])}
     for index, original in enumerate(prepared["rows"]):
-        row = copy.deepcopy(original)
+        row = copy_json(original)
         day = row["date"]
-        ma = {**copy.deepcopy(trends[day]), **copy.deepcopy(row["agents"]["ma"])}
+        ma = {**copy_json(trends[day]), **copy_json(row["agents"]["ma"])}
         scored = ma.get("status") == "scored"
         # Invalid or missing heads remain unavailable, never neutral/zero.
         if not scored:
@@ -413,16 +413,16 @@ def legacy_reference_overlay(features, calendar, *, model_run_id=None, model_fol
             "target": "complete_fee_net_roundtrip_high_return_and_initial_risk",
             "in_scope": position["reference_quality_probability"] is not None,
             "threshold": cfg["consensus"]["high_return_threshold"],
-            "model_identity": copy.deepcopy(position["reference_quality_identity"]),
+            "model_identity": copy_json(position["reference_quality_identity"]),
             "reference_population_hash": position["reference_population_hash"],
             "qualification_hash": position["reference_quality_qualification_hash"],
             "applied_to_reference_position": position["status"] == "increase_exposure",
             "applied_to_actual_entry": False, "entry_probability": None, "exit_probability": None,
-            "reason_codes": copy.deepcopy(position["reason_codes"])}
+            "reason_codes": copy_json(position["reason_codes"])}
         day_source_points = [point for event in row.get("candidate_evidence", [])
             if (point := _source_reference_point(event, row)) is not None]
         source_points.extend(day_source_points)
-        recommendation.update(reference_risk_plan=copy.deepcopy(risk), position_reference=copy.deepcopy(position))
+        recommendation.update(reference_risk_plan=copy_json(risk), position_reference=copy_json(position))
         row.update(reference_risk_plan=risk, position_reference=position,
             source_reference_points=day_source_points)
         for key in ("entry_plan", "raw_risk_plan", "entry_eligible", "original_opportunity_ids", "mode"):
@@ -430,14 +430,14 @@ def legacy_reference_overlay(features, calendar, *, model_run_id=None, model_fol
         row.update(analysis_mode="reference", reference_only=True, account_scope="none",
             reference_action=action, action=action, reference_recommendation=recommendation,
             reason_codes=reasons, emitted=action in {"BUY", "SELL"},
-            events=copy.deepcopy(row.get("candidate_evidence", [])),
+            events=copy_json(row.get("candidate_evidence", [])),
             reference_close=row["reference_price"], reference_price_date=day,
             reference_price_source="signal_day_close", next_market_session=following.get(day),
             high_return_probability=None, exit_probability=None, buy_quality_bonus=None,
             buy_total_score=row["buy_base_score"],
             reference_quality_probability=position["reference_quality_probability"],
             reference_buy_total_score=position["reference_buy_total_score"],
-            reference_quality_identity=copy.deepcopy(position["reference_quality_identity"]),
+            reference_quality_identity=copy_json(position["reference_quality_identity"]),
             model_resolution={**ma.get("model_identity", {}), "model_family": STRATEGY_ID,
                 "schema_family": STRATEGY_ID, "display_name": DISPLAY_NAME, "probability": None,
                 "direction_probabilities": {key: ma.get(key) for key in ("p_up", "p_down", "p_neutral")},
@@ -451,16 +451,16 @@ def legacy_reference_overlay(features, calendar, *, model_run_id=None, model_fol
                 "event_type": "direction_reference", "reference_only": True, "analysis_mode": "reference",
                 "reference_price": row["reference_price"], "reference_price_date": day,
                 "reference_price_source": "signal_day_close", "reason_codes": reasons,
-                "source_event_ids": copy.deepcopy(row.get("fresh_candidate_ids", [])),
+                "source_event_ids": copy_json(row.get("fresh_candidate_ids", [])),
                 "buy_base_score": row["buy_base_score"], "sell_base_score": row["sell_base_score"]}
             row["event_id"] = point["event_id"]
             points.append(point)
         counts[ma.get("status", "unavailable")] += 1
         rows.append(row)
-    prepared.update(rows=copy.deepcopy(rows), events=points, direction_points=points,
+    prepared.update(rows=copy_json(rows), events=points, direction_points=points,
         mode="reference", analysis_mode="reference", reference_only=True,
         candidate_policy="independent_daily_direction_reference")
-    latest = copy.deepcopy(rows[-1]) if rows[-1]["date"] == cutoff else {
+    latest = copy_json(rows[-1]) if rows[-1]["date"] == cutoff else {
         "date": cutoff, "symbol": str(frame.iloc[0].symbol), "available_at": cutoff + "T15:00:00+08:00",
         "action": "WAIT", "direction": "UNAVAILABLE", "reference_action": "WAIT",
         "reference_price": None, "reference_close": None, "reference_price_date": cutoff,
@@ -480,30 +480,31 @@ def legacy_reference_overlay(features, calendar, *, model_run_id=None, model_fol
             current_position_fraction=current_position_fraction, config=cfg,
             model_run_id=root.name if root is not None else None)
         latest["source_reference_points"] = []
-        latest["reference_recommendation"].update(reference_risk_plan=copy.deepcopy(latest["reference_risk_plan"]),
-            position_reference=copy.deepcopy(latest["position_reference"]))
+        latest["reference_recommendation"].update(reference_risk_plan=copy_json(latest["reference_risk_plan"]),
+            position_reference=copy_json(latest["position_reference"]))
     latest.update(analysis_mode="reference", reference_only=True, account_scope="none",
         model_family=STRATEGY_ID, schema_family=STRATEGY_ID, display_name=DISPLAY_NAME,
         probability_scope="observed_market_direction", next_market_session=following.get(cutoff),
         model_policy="pinned" if model_fold and use_models else "auto" if use_models else "disabled",
         model_fold=model_fold if use_models else None,
         resolved_model_fold=bundles[0]["name"] if model_fold and use_models and bundles else None)
-    stats = copy.deepcopy(getattr(session, "diagnostics", {}))
-    reference_stats = copy.deepcopy(getattr(quality_session, "diagnostics", {}))
+    stats = copy_json(getattr(session, "diagnostics", {}))
+    reference_stats = copy_json(getattr(quality_session, "diagnostics", {}))
     return {"strategy_version": STRATEGY_ID, "display_name": DISPLAY_NAME,
         "analysis_mode": "reference", "reference_only": True, "account_scope": "none",
         "models_enabled": bool(use_models), "structure_only": not use_models,
         "rows": rows, "trend_consensus": prepared, "reference_points": points,
         "source_reference_points": source_points,
-        "reference_risk_plan": copy.deepcopy(latest["reference_risk_plan"]),
-        "position_reference": copy.deepcopy(latest["position_reference"]),
+        "reference_risk_plan": copy_json(latest["reference_risk_plan"]),
+        "position_reference": copy_json(latest["position_reference"]),
         "reference_quality_probability": latest["position_reference"]["reference_quality_probability"],
-        "reference_recommendation": copy.deepcopy(latest["reference_recommendation"]),
+        "reference_recommendation": copy_json(latest["reference_recommendation"]),
         "account_actions": None, "latest_decision": latest, "features": frame, "native_pack": pack,
-        "wyckoff_events": pack.get("wyckoff_events", []), "usage_mode": model_mode,
+        "wyckoff_events": pack.get("wyckoff_events", []), "ict_events": pack.get("ict_events", []),
+        "usage_mode": model_mode,
         "model_run_id": root.name if root else None, "model_gate": (report or {}).get("model_gate", {"passed": False}),
         "publication_allowed": False, "source_context_hash": source_context_hash,
-        "pricing_assumptions": copy.deepcopy(REFERENCE_PRICING_ASSUMPTIONS),
+        "pricing_assumptions": copy_json(REFERENCE_PRICING_ASSUMPTIONS),
         "compute_info": {"model_family": STRATEGY_ID, "display_name": DISPLAY_NAME,
             "selected_device": actual_device, "actual_device": "cpu", "model_inference_device": "cpu",
             "research": True, "account_simulated": False,
@@ -537,7 +538,7 @@ def _load_legacy_reference_model_run(model_run_id=None, *, as_of=None):
 
 
 def _display_identity(identity, mode):
-    value = copy.deepcopy(identity or {})
+    value = copy_json(identity or {})
     value.update(usage_mode=mode, historical_reconstruction=mode == "historical")
     return value
 
@@ -556,19 +557,19 @@ def _pinned_catalogues(report, checkpoint, cutoff):
     # Pin only the entry filter. Ordinary trend/exit continuation keeps the
     # same strictly chronological catalogue that generated its E1 targets.
     # forward_trend enforces every individual head's availability clock.
-    return copy.deepcopy(report.get("trend_bundles", [])), entries
+    return copy_json(report.get("trend_bundles", [])), entries
 
 
 def _latest_observed_decision(rows, account_rows, cutoff, symbol):
     if rows[-1]["date"] == cutoff:
-        return copy.deepcopy(rows[-1])
+        return copy_json(rows[-1])
     reason = "missing_target_market_session"
     return {"date": cutoff, "symbol": symbol, "available_at": cutoff + "T15:00:00+08:00",
         "reference_price": None, "reference_close": None, "reference_price_date": cutoff,
         "reason_codes": [reason], "events": [], "candidate_evidence": [], "entry_plan": None,
         "buy_base_score": None, "sell_base_score": None, "buy_total_score": None,
         "high_return_probability": None, "exit_probability": None,
-        "account_action": copy.deepcopy(account_rows.get(cutoff)), "holding": None,
+        "account_action": copy_json(account_rows.get(cutoff)), "holding": None,
         "model_resolution": {"probability": None, "reason_codes": [reason]},
         "agents": {source: {"status": "input_ineligible", "evaluation_status": "input_ineligible",
             "in_scope": False, "input_eligible": False, "kind": "rule_evidence" if source in {"structure", "wyckoff"} else "model_probability",
@@ -650,9 +651,9 @@ def runtime_overlay(features, calendar, *, model_run_id=None, model_fold=None, m
             "reason_codes": ([] if passed else ["high_return_below_threshold"]) if status == "scored" else [status],
             "probability_scope": "actual_flat_account_at_signal_close", "usage_mode": model_mode,
             "training_population": TRAINING_POPULATION,
-            **{key: copy.deepcopy(candidate.get(key)) for key in
+            **{key: copy_json(candidate.get(key)) for key in
                 ("attempt_id", "economic_group_id", "original_opportunity_ids", "reference_state_hash", "flat_state_hash", "entry_plan_hash")}}
-        evaluation_by_day[day] = copy.deepcopy(value)
+        evaluation_by_day[day] = copy_json(value)
         return value
 
     evaluate_entry.recipe_hash = stable_hash({"strategy": STRATEGY_ID, "entry_models": entry_bundles,
@@ -686,9 +687,9 @@ def runtime_overlay(features, calendar, *, model_run_id=None, model_fold=None, m
     following = dict(zip(calendar[:-1], calendar[1:]))
     rows, counts = [], Counter()
     for original in prepared["rows"]:
-        row = copy.deepcopy(original)
+        row = copy_json(original)
         day = row["date"]
-        ma = {**copy.deepcopy(trends[day]), **copy.deepcopy(row["agents"]["ma"])}
+        ma = {**copy_json(trends[day]), **copy_json(row["agents"]["ma"])}
         ma.update(kind="model_probability", target="next_verified_open_horizon_direction",
             in_scope=bool(trends[day].get("model_available") and trends[day].get("input_eligible")),
             model_identity=_display_identity(trends[day].get("model_identity"), model_mode))
@@ -700,7 +701,7 @@ def runtime_overlay(features, calendar, *, model_run_id=None, model_fold=None, m
                 agent.update(effective_demand=agent.get("buy_strength"), effective_supply=agent.get("sell_strength"))
         # The Broker validates identity, population and both quality gates.
         # Export that actual decision rather than the adapter's unvalidated copy.
-        quality = copy.deepcopy((account_rows.get(day) or {}).get("entry_evaluation") or evaluation_by_day.get(day))
+        quality = copy_json((account_rows.get(day) or {}).get("entry_evaluation") or evaluation_by_day.get(day))
         if quality is not None:
             quality.setdefault("kind", "model_probability")
             quality.setdefault("threshold", cfg["consensus"]["high_return_threshold"])
@@ -736,8 +737,8 @@ def runtime_overlay(features, calendar, *, model_run_id=None, model_fold=None, m
             attempt_identity=ATTEMPT_IDENTITY, economic_group_identity=ECONOMIC_GROUP_IDENTITY)
         for key in ("attempt_id", "economic_group_id", "original_opportunity_ids", "reference_state_hash", "flat_state_hash", "entry_plan_hash"):
             if key in attempt:
-                quality[key] = copy.deepcopy(attempt[key])
-        quality["label_target"] = copy.deepcopy(label_target)
+                quality[key] = copy_json(attempt[key])
+        quality["label_target"] = copy_json(label_target)
         quality["configured_weight"] = cfg["consensus"]["quality_weight"]
         quality["quality_contribution"] = quality["buy_contribution"] = (
             cfg["consensus"]["quality_weight"] * quality["probability"] if quality["probability"] is not None else None)
@@ -745,22 +746,22 @@ def runtime_overlay(features, calendar, *, model_run_id=None, model_fold=None, m
         row["agents"]["high_return"] = quality
         row["buy_quality_bonus"] = quality["quality_contribution"]
         row["buy_total_score"] = row["buy_base_score"] + (quality["quality_contribution"] or 0.)
-        row.update(events=copy.deepcopy(row.get("candidate_evidence", [])), reference_close=row["reference_price"],
+        row.update(events=copy_json(row.get("candidate_evidence", [])), reference_close=row["reference_price"],
             reference_price_date=day, next_market_session=following.get(day),
             high_return_probability=quality["probability"], exit_probability=None,
-            entry_attempt={key: copy.deepcopy(quality.get(key)) for key in
+            entry_attempt={key: copy_json(quality.get(key)) for key in
                 ("attempt_id", "economic_group_id", "original_opportunity_ids", "reference_state_hash", "flat_state_hash", "entry_plan_hash")}
                 if attempt else None,
-            account_action=copy.deepcopy(account_rows.get(day)), holding=copy.deepcopy(holding_by_day.get(day)),
+            account_action=copy_json(account_rows.get(day)), holding=copy_json(holding_by_day.get(day)),
             model_resolution={**quality.get("model_identity", {}), "model_family": STRATEGY_ID,
                 "schema_family": STRATEGY_ID, "display_name": DISPLAY_NAME,
                 "probability": quality["probability"], "reason_codes": quality["reason_codes"],
                 "training_population": TRAINING_POPULATION,
                 "attempt_id": quality.get("attempt_id"), "economic_group_id": quality.get("economic_group_id"),
-                "original_opportunity_ids": copy.deepcopy(quality.get("original_opportunity_ids")), "publication_allowed": False})
+                "original_opportunity_ids": copy_json(quality.get("original_opportunity_ids")), "publication_allowed": False})
         counts[quality["status"]] += 1
         rows.append(row)
-    prepared["rows"] = copy.deepcopy(rows)
+    prepared["rows"] = copy_json(rows)
     for event in prepared["events"]:
         event.pop("consensus", None)
     prepared["direction_points"] = prepared["events"]
@@ -774,15 +775,16 @@ def runtime_overlay(features, calendar, *, model_run_id=None, model_fold=None, m
         latest.update(action="WAIT", position_intent="WAIT")
     latest.update(model_family=STRATEGY_ID, schema_family=STRATEGY_ID, display_name=DISPLAY_NAME,
         account_context=account["context"], probability_scope="actual_flat_account_at_signal_close")
-    trend_stats = copy.deepcopy(getattr(trend_session, "diagnostics", {}))
-    interval_stats = copy.deepcopy(getattr(binary_session, "diagnostics", {}))
+    trend_stats = copy_json(getattr(trend_session, "diagnostics", {}))
+    interval_stats = copy_json(getattr(binary_session, "diagnostics", {}))
     return {"strategy_version": STRATEGY_ID, "display_name": DISPLAY_NAME, "rows": rows,
         "trend_consensus": prepared, "account_actions": account, "latest_decision": latest,
         "features": frame, "native_pack": pack, "wyckoff_events": pack.get("wyckoff_events", []),
+        "ict_events": pack.get("ict_events", []),
         "usage_mode": model_mode, "model_run_id": root.name if root else None,
         "model_gate": (report or {}).get("model_gate", {"passed": False}), "publication_allowed": False,
-        "pricing_assumptions": copy.deepcopy(PRICING_ASSUMPTIONS),
-        "high_return_target": copy.deepcopy(label_target),
+        "pricing_assumptions": copy_json(PRICING_ASSUMPTIONS),
+        "high_return_target": copy_json(label_target),
         "compute_info": {"model_family": STRATEGY_ID, "display_name": DISPLAY_NAME,
             "selected_device": actual_device, "actual_device": "cpu", "model_inference_device": "cpu",
             "research": True, "actual_cuda_inference": False, "actual_mps_inference": False,

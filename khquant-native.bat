@@ -26,6 +26,8 @@ if not exist "%venv_dir%\Scripts\python.exe" (
 )
 
 set "PYTHONPATH=%repo_root%\app"
+rem Windows GBK locale: force UTF-8 file I/O (Python 3.12 defaults to the system locale otherwise)
+set "PYTHONUTF8=1"
 if /i "%1"=="dashboard" (
     echo Starting KHQuant dashboard using the port configured in .env ...
 )

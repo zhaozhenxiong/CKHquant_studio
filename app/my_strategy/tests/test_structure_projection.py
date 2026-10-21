@@ -7,19 +7,27 @@ from my_strategy.tests.test_reference_analysis_ui import run_js
 def test_source_projection_preserves_evidence_and_removes_uninitialized_targets():
     event = {"action": "SELL", "source": "structure", "reference_layer": "source",
              "date": "2026-07-31", "reference_price": 31.2, "event_id": "source-s"}
+    ict_event = {"action": "BUY", "source": "ict", "reference_layer": "source",
+                 "date": "2026-08-03", "reference_price": 30.8, "event_id": "source-ict-b"}
     row = {"date": "2026-10-14", "position_reference": {"target_position_fraction": 0},
-           "agents": {"ma": {"status": "model_unavailable"}, "structure": {"sell_strength": .5}},
-           "source_reference_points": [event], "reference_points": [{"action": "SELL"}]}
+           "agents": {"ma": {"status": "model_unavailable"}, "structure": {"sell_strength": .5},
+                      "ict": {"buy_strength": .6}},
+           "source_reference_points": [event, ict_event], "reference_points": [{"action": "SELL"}]}
     original = {"research": {"calendar_run_id": "calendar"}, "position_reference": {"target": 0},
                 "next_session_decision": row, "chart_evidence": {"rows": [row]},
-                "source_reference_points": [event], "trend_consensus": {"rows": [row]}}
+                "source_reference_points": [event, ict_event], "trend_consensus": {"rows": [row]}}
     before = deepcopy(original)
     result = structure_projection(original)
     assert original == before
     assert result["source_reference_points"][0]["event_id"] == "source-s"
     assert "position_reference" not in result
     assert "position_reference" not in result["next_session_decision"]
-    assert "ma" not in result["chart_evidence"]["rows"][0]["agents"]
+    agents = result["chart_evidence"]["rows"][0]["agents"]
+    assert "ma" not in agents
+    assert agents["ict"] == {"buy_strength": .6}, "ICT evidence stays inside the structure/volume projection"
+    ict_projected = result["chart_evidence"]["rows"][0]["source_reference_points"][1]
+    assert ict_projected["event_id"] == "source-ict-b"
+    assert ict_projected["source_relationship_text"].startswith("已确认结构与量价来源")
     assert not result["capabilities"]["reference_position"]
     assert result["structure_context"]["calendar_run_id"] == "calendar"
 

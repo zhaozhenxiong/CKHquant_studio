@@ -35,17 +35,23 @@ class LocalCache:
         self.ensure_dirs()
 
     def ensure_dirs(self) -> None:
-        for path in [
-            self.stock_daily_dir,
-            self.index_daily_dir,
+        paths = [
             self.stock_basic_dir,
             self.custom_pool_dir,
-            self.data_root / "processed" / "stock_daily_adj",
-            self.data_root / "processed" / "factors",
-            self.data_root / "processed" / "signals",
-            self.data_root / "qlib_data",
             self.metadata_dir,
-        ]:
+        ]
+        if write_files():
+            # Legacy file-mode layout is only created when file writes are
+            # enabled; db mode must not spawn empty legacy directories.
+            paths += [
+                self.stock_daily_dir,
+                self.index_daily_dir,
+                self.data_root / "processed" / "stock_daily_adj",
+                self.data_root / "processed" / "factors",
+                self.data_root / "processed" / "signals",
+                self.data_root / "qlib_data",
+            ]
+        for path in paths:
             path.mkdir(parents=True, exist_ok=True)
 
     def stock_daily_path(self, code: str) -> Path:

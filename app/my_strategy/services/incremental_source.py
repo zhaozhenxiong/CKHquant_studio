@@ -263,6 +263,7 @@ class IncrementalSource:
             'training_eligible':False,'mode':'current_reference','identity':identity,
             'structure':_evaluation(evaluation['structure'],symbol,'structure',day),
             'wyckoff':_evaluation(evaluation['wyckoff'],symbol,'wyckoff',day),
+            'ict':_evaluation(evaluation['ict'],symbol,'ict',day),
             'events_at_day':[_fact(e,symbol,e['source'],_close(day)) for e in events if e['date']==day]})
         result['row_hash']=stable_hash(result)
         return result

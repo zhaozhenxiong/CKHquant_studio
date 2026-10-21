@@ -176,7 +176,7 @@ def test_default_dates_device_and_batch_http_contract(manager, monkeypatch):
         assert historical.status_code == 202
         assert historical.json()["spec"]["start"] == "2024-01-01"
         assert "start" not in client.post("/api/tasks", json={"kind": "update"}).json()["spec"]
-        for field, value in (("device", "gpu:1"), ("cpu_workers", True), ("cpu_workers", 17), ("batch_size", 0), ("batch_size", 129)):
+        for field, value in (("device", "gpu:1"), ("cpu_workers", True), ("cpu_workers", 25), ("batch_size", 0), ("batch_size", 129)):
             assert client.post("/api/tasks", json={"kind": "scan", "spec": {field: value}}).status_code == 422
 
 
@@ -210,3 +210,57 @@ def test_compute_aggregation_keeps_cpu_and_cuda_provenance():
     assert mixed["fallback_reason"] == fallback["fallback_reason"]
     assert mixed["stages"][0]["device"] == "mixed"
     assert gpu["stages"][0]["device"] == "cuda:1"
+
+
+def test_research_analysis_reuses_compute_cache_without_permanent_run(manager, monkeypatch):
+    """Reference (research) previews are keyed by request config + causal inputs,
+    so an identical request returns the cached result without recomputing."""
+    from my_strategy.web_dashboard import api, trend_strategy
+    calls = []
+    monkeypatch.setattr(api, '_research_preview_identity', lambda spec, settings:
+        {'fixture': str(manager.results.db_path), 'request': spec.model_dump(mode='json', exclude_none=True),
+         'input_sha': 'fixed-input'})
+    def calculate(**kwargs):
+        calls.append(kwargs)
+        return {'symbol': kwargs['symbol'], 'data_end': '2025-09-30', 'data_version': 'fixed-input',
+                'as_of': kwargs['as_of'], 'frequencies': {}, 'events': [], 'research': {'model_run_id': 'm1'}}
+    monkeypatch.setattr(trend_strategy, 'analyze_trend_consensus', calculate)
+    with TestClient(create_app(manager)) as client:
+        body = {'research': True, 'symbol': '000001.SZ', 'start': '2025-01-01', 'as_of': '2025-09-30',
+                'analysis_method': 'legacy_reference', 'analysis_mode': 'reference',
+                'consensus_version': 'reference_position_v1', 'usage_mode': 'historical',
+                'model_policy': 'auto', 'device': 'auto', 'current_position_fraction': 0}
+        first = client.post('/api/analysis', json=body)
+        assert first.status_code == 200, first.text
+        first = first.json()
+        second = client.post('/api/analysis', json=body).json()
+        assert first['preview'] is True and first['saved'] is False and first['reused'] is False
+        assert first['preview_id'] == second['preview_id'] and second['reused'] is True
+        assert 'run_id' not in first and 'run_context' not in first
+        assert len(calls) == 1, '第二次相同请求必须命中计算缓存'
+        assert client.get('/api/runs').json()['runs'] == []
+        changed = client.post('/api/analysis', json={**body, 'current_position_fraction': 0.5}).json()
+        assert changed['reused'] is False and len(calls) == 2, '请求配置变化必须重新计算'
+
+
+def test_research_preview_identity_covers_model_data_calendar_and_code(manager, monkeypatch):
+    """The real research identity reacts to every causal input class."""
+    from my_strategy.web_dashboard import api
+    spec = SimpleNamespace(symbol='000001.SZ', start='2025-01-01', end=None, as_of='2025-09-30',
+                           calendar_run_id='cal-1', model_run_id=None,
+                           model_dump=lambda mode, exclude_none: {'symbol': '000001.SZ'})
+    def fake_bars(symbol, end=None, as_of=None):
+        frame = pd.DataFrame()
+        frame.attrs['data_version'] = 'v1'
+        return frame
+    monkeypatch.setattr('my_strategy.adapters.czsc_adapter.load_bars', fake_bars)
+    monkeypatch.setattr('my_strategy.services.czsc_trend_support._calendar', lambda run_id: (['2025-09-30'], run_id))
+    monkeypatch.setattr('my_strategy.services.light_research.structure_identity', lambda: {'engine': 'e1'})
+    monkeypatch.setattr('my_strategy.services.reference_training.active_reference_run_id', lambda: 'active-model-1')
+    first = api._research_preview_identity(spec, {})
+    assert first['kind'] == 'reference_analysis_preview_v1'
+    assert first['model_run_id'] == 'active-model-1'
+    assert first['raw_prefix_sha256'] == 'v1' and first['calendar']['run_id'] == 'cal-1'
+    assert 'reference_runtime.py' in first['adapter_code'] and 'api.py' in first['adapter_code']
+    monkeypatch.setattr('my_strategy.services.reference_training.active_reference_run_id', lambda: 'active-model-2')
+    assert api._research_preview_identity(spec, {}) != first, '生效模型替换必须使缓存身份失效'

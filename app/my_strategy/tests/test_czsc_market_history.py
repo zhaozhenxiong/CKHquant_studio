@@ -180,7 +180,7 @@ def test_scan_uses_existing_overlays_once_per_stock_and_persists_bounded_facts(t
     db = tmp_path / "results.db"; reports = tmp_path / "runs"
     context = SimpleNamespace(run_id="scan", subdir=lambda name: reports / "scan" / name, to_dict=lambda: {"run_id": "scan"})
     real_store = czsc_results.ResultStore(db_path=db, runs_root=reports)
-    monkeypatch.setattr(czsc_adapter, "latest_market_date", lambda end=None: DATES[-1])
+    monkeypatch.setattr(czsc_adapter, "latest_market_date", lambda end=None, **_kw: DATES[-1])
     monkeypatch.setattr(czsc_adapter, "list_symbols", lambda: [{"symbol": "a", "name": "A"}, {"symbol": "b", "name": "B"}])
     monkeypatch.setattr(czsc_trend_support, "_calendar", lambda value: (DATES, "calendar"))
     monkeypatch.setattr(runtime, "load_reference_run", lambda value, **kwargs: (None, None))

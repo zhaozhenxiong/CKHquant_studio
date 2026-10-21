@@ -114,7 +114,7 @@
       markers.push({id:group.id, time:group.time, position:buying ? 'belowBar' : 'aboveBar',
         color:buying ? up : down,
         shape:buying ? 'arrowUp' : 'arrowDown',
-        text:group.kind === 'method_reference' ? `法${letter}` : source ? `${({structure:'结',wyckoff:'量',ma:'均'})[group.sources[0]] || '源'}${letter}` : `${group.consensus_version === 'reference_position_v1' ? '参' : '共'}${letter}`,
+        text:group.kind === 'method_reference' ? `法${letter}` : source ? `${({structure:'结',wyckoff:'量',ict:'ICT',ma:'均'})[group.sources[0]] || '源'}${letter}` : `${group.consensus_version === 'reference_position_v1' ? '参' : '共'}${letter}`,
         size:source ? .7 : 1});
     }
     return {markers,mappings,groups,intentCount,deferredCount,ignoredCount,formingProjectedCount,

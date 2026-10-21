@@ -47,6 +47,17 @@ def isolated_delivered_strategy_selection(monkeypatch):
     monkeypatch.setattr(czsc_trend_runtime, 'CURRENT_MODEL_PATH', current)
 
 
+@pytest.fixture(autouse=True)
+def isolated_native_pack_root(monkeypatch, tmp_path):
+    """Native evidence packs never cross tests or touch workstation data.
+
+    reference_overlay and scan workers share one on-disk pack store; each test
+    gets an empty root so a pack stored under a monkeypatched builder can
+    never leak into another test's identical frame identity.
+    """
+    monkeypatch.setenv("KHQUANT_NATIVE_PACK_ROOT", str(tmp_path / "native_packs"))
+
+
 def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line("markers", "slow: marks tests as slow (integration tests)")
 

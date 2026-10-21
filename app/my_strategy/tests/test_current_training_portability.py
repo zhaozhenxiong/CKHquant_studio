@@ -486,3 +486,46 @@ def test_broker_comparison_serializes_json_and_ledger_paths_as_posix(tmp_path, m
 def test_windows_relative_path_serialization_contract():
     relative = PureWindowsPath("validation") / "model_comparison" / "plan" / "comparison.json"
     assert relative.as_posix() == "validation/model_comparison/plan/comparison.json"
+
+
+def test_reference_facade_strips_retired_auto_replace_everywhere(tmp_path, monkeypatch):
+    """Preflight/save_default/validate_plan/run_training_job drop the retired
+    auto_replace key at the facade boundary (with a recorded warning on
+    preflight) instead of failing the whole training card with a 400."""
+    store = ResultStore(tmp_path / "results.db", tmp_path / "runs")
+    service = center.TrainingCenter(store=store, metadata_root=tmp_path / "metadata")
+    calls = {}
+
+    def fake_reference_call(method, *args, **kwargs):
+        calls[method] = (args, kwargs)
+        if method == "preflight":
+            return {"valid": True, "errors": [], "warnings": ["原始警告"], "plan": {"plan_id": "p1"}}
+        if method in ("save_default", "validate_plan", "execute_training"):
+            return {"ok": True}
+        raise AssertionError(method)
+
+    monkeypatch.setattr(service, "_reference_call", fake_reference_call)
+
+    result = service.preflight({"device": "cpu", "auto_replace": True})
+    assert calls["preflight"][0][0] == {"device": "cpu"}
+    assert result["warnings"] == ["原始警告", service._retired_parameters_note(["auto_replace"])]
+    assert "auto_replace" in result["warnings"][-1]
+
+    service.save_default({"device": "cpu", "auto_replace": False}, 0)
+    assert calls["save_default"][0][0] == {"device": "cpu"}
+
+    service.validate_plan("p1", {"device": "cpu", "auto_replace": True})
+    assert calls["validate_plan"][1]["parameters"] == {"device": "cpu"}
+
+    clean, dropped = service._sanitize_reference_parameters({"device": "cpu"})
+    assert clean == {"device": "cpu"} and dropped == []
+    assert service._sanitize_reference_parameters(None) == (None, [])
+
+
+def test_reference_parameters_still_reject_unknown_keys_loudly():
+    """The strict reference contract is unchanged: genuinely unknown keys raise."""
+    from my_strategy.services import reference_training
+    with pytest.raises(ValueError, match="不接受旧训练参数"):
+        reference_training.parameters({"min_net_return": 0.08})
+    with pytest.raises(ValueError, match="不接受旧训练参数"):
+        reference_training.parameters({"auto_replace": True})

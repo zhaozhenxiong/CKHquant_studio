@@ -5,12 +5,12 @@ from my_strategy.services import method_compute as compute
 
 def test_source_workers_are_bounded_reserve_coordinator_and_cap_population(monkeypatch):
     monkeypatch.setattr(compute.os,'cpu_count',lambda:14)
-    assert compute.source_workers()==8
-    assert compute.source_workers(12)==12
+    assert compute.source_workers()==12
+    assert compute.source_workers(16)==16
     assert compute.source_workers(population=2)==2
     monkeypatch.setattr(compute.os,'cpu_count',lambda:2)
     assert compute.source_workers()==1
-    for value in (0,13,-1,True,2.5):
+    for value in (0,17,-1,True,2.5):
         with pytest.raises(ValueError):compute.source_workers(value)
 
 
@@ -41,10 +41,10 @@ def test_missing_or_conflicting_tensor_evidence_never_claims_gpu(key,value):
     assert calls.report()['execution_verified_calls']==0
 
 
-def test_combined_api_cap_is_twelve_without_changing_legacy_sixteen():
+def test_combined_api_cap_is_sixteen_without_changing_legacy_twentyfour():
     from my_strategy.web_dashboard.api import TaskSpec
     for method in ('structure_kronos','structure_kronos_ma_mlp','structure_kronos_ma_l2'):
-        assert TaskSpec(analysis_method=method,cpu_workers=12).cpu_workers==12
-        for value in (13,14,15,16):
-            with pytest.raises(ValueError,match='12'):TaskSpec(analysis_method=method,cpu_workers=value)
-    assert TaskSpec(analysis_method='legacy_reference',cpu_workers=16).cpu_workers==16
+        assert TaskSpec(analysis_method=method,cpu_workers=16).cpu_workers==16
+        for value in (17,18,19,20,21,22,23,24):
+            with pytest.raises(ValueError,match='16'):TaskSpec(analysis_method=method,cpu_workers=value)
+    assert TaskSpec(analysis_method='legacy_reference',cpu_workers=24).cpu_workers==24

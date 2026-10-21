@@ -17,10 +17,13 @@ from my_strategy.core.run_context import stable_hash
 def batch_settings(cpu_workers: int | None = None, batch_size: int | None = None) -> tuple[int, int]:
     if any(value is not None and (isinstance(value, bool) or not isinstance(value, int)) for value in (cpu_workers, batch_size)):
         raise ValueError("进程数与微批大小必须为整数")
-    workers = int(cpu_workers if cpu_workers is not None else os.environ.get("KHQUANT_CPU_WORKERS", "4"))
+    # Adaptive default: single-threaded workers scale with the host, reserving
+    # cores for the coordinator and OS; worker count never changes results.
+    default_workers = min(12, max(1, (os.cpu_count() or 2) - 4))
+    workers = int(cpu_workers if cpu_workers is not None else os.environ.get("KHQUANT_CPU_WORKERS") or default_workers)
     size = int(batch_size if batch_size is not None else os.environ.get("KHQUANT_GPU_BATCH_SIZE", "32"))
-    if not 1 <= workers <= 16:
-        raise ValueError("CPU 准备进程数应为 1 到 16")
+    if not 1 <= workers <= 24:
+        raise ValueError("CPU 准备进程数应为 1 到 24")
     if not 1 <= size <= 128:
         raise ValueError("GPU 微批大小应为 1 到 128")
     return workers, size

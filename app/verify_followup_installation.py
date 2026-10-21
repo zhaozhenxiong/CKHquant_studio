@@ -48,25 +48,25 @@ def navigation_probe():
 
     parsed = Elements(); parsed.feed(html)
     require(all(name in parsed.identities for name in (
-        'analysis-chart-content', 'analysis-account-view', 'analysis-account-chart',
-        'analysis-account-result', 'analysis-account-strategy', 'analysis-forecast-view',
-        'market-backtest-form', 'scan-opportunities', 'scan-backtest-panel', 'board-refresh-workers')),
-        'new chart or market controls missing')
+        'analysis-chart', 'analysis-forecast-view', 'analysis-position',
+        'market-backtest-form', 'view-backtest', 'scan-opportunities', 'board-refresh-workers',
+        'web-training-card', 'web-training-preflight', 'web-training-start')),
+        'new chart, backtest or training controls missing')
     removed = {'marker-details', 'chart-range-summary', 'replay-evidence-card',
-        'event-context', 'analysis-prediction-history-state'}
+        'event-context', 'analysis-prediction-history-state',
+        'analysis-chart-content', 'analysis-account-view', 'analysis-account-chart',
+        'analysis-account-result', 'analysis-account-strategy', 'scan-backtest-panel',
+        'analysis-mode', 'analysis-device', 'scan-mode', 'layer-method'}
     require(not removed.intersection(parsed.identities), 'removed explanatory controls reappeared')
     require('class="time-window"' not in html and 'method-transfer-note' not in html, 'removed toolbar or transfer note reappeared')
-    for name in ('analysis-mode', 'analysis-device'):
-        require(any('analysis-method-device' in item[2].split() for item in parsed.controls[name]),
-            'device and analysis method are no longer parallel controls')
     panel = (root / 'js/board_panel.js').read_text(encoding='utf-8')
     require("[['90','近90个交易日'],['50','近50个交易日'],['20','近20个交易日']]" in panel
         and "$('capital-window').value='20'" in panel, 'capital windows/default changed')
     require('/capital-history/' in panel, 'long capital windows are not backed by the history endpoint')
     for name in ('star.svg', 'star-fill.svg', 'chevron-up.svg', 'chevron-down.svg', 'LICENSE'):
         require((root / 'vendor/bootstrap-icons' / name).is_file(), 'market icon/license missing')
-    return dict(status='passed', existing_account_chart=True, parallel_method_device=True,
-        requested_explanations_removed=True, market_workspace=True,
+    return dict(status='passed', fixed_structure_method=True, backtest_page=True,
+        requested_explanations_removed=True, retired_controls_absent=True, market_workspace=True,
         capital_windows=[90, 50, 20], capital_default=20, icon_license_present=True)
 
 

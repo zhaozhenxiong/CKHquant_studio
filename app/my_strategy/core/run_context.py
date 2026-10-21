@@ -170,8 +170,8 @@ def create_run_context(**kwargs) -> RunContext:
     identity = create_run_identity(**kwargs)
     context = RunContext(**asdict(identity))
     context.run_dir()
-    for name in ["config", "data_snapshots", "signals", "backtests", "reports", "logs", "validation"]:
-        context.subdir(name)
+    # Subdirectories are created on demand by artifact_subdir/_save callers;
+    # the run scaffold itself must not spawn empty config/signals/etc. dirs.
     context.write_metadata({"config": kwargs.get("config") or {}})
     return context
 

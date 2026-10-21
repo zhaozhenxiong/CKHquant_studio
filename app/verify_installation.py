@@ -18,7 +18,7 @@ import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-PRIMARY_PAGES = ("analysis", "scan", "watchlist", "simulation", "data")
+PRIMARY_PAGES = ("analysis", "scan", "backtest", "watchlist", "simulation", "data")
 COMBINED_METHODS = ('structure_kronos', 'structure_kronos_ma_mlp', 'structure_kronos_ma_l2')
 
 
@@ -43,8 +43,7 @@ def verify_primary_navigation(html: str) -> list[str]:
     parsed=Navigation();parsed.feed(html)
     if tuple(parsed.routes)!=PRIMARY_PAGES or not {'view-simulation','light-predict-form','light-score-type','light-score-variant'}<=parsed.ids:
         raise RuntimeError('Installed primary navigation or Agent/MLP controls are incomplete')
-    if (any(not set(COMBINED_METHODS) <= set(parsed.options.get(name, [])) for name in ('analysis-mode', 'scan-mode'))
-            or 'ma_trend_v1' not in parsed.options.get('light-feature-profile', [])
+    if ('ma_trend_v1' not in parsed.options.get('light-feature-profile', [])
             or not {'task-history-panel', 'task-delete-selected', 'task-cleanup-preview'} <= parsed.ids):
         raise RuntimeError('Installed v1.0.1 method/profile/task controls are incomplete')
     return parsed.routes
@@ -221,9 +220,9 @@ def verify_v102_views(report: dict) -> dict:
 def verify_v103_followup(report: dict) -> dict:
     expected = dict(schema='followup_views_installation_v1', status='passed', fixture='synthetic_installation_only',
         production_state_touched=False, inference_calls=0, work_submitted=False,
-        navigation=dict(status='passed', existing_account_chart=True, parallel_method_device=True,
-            requested_explanations_removed=True, market_workspace=True, capital_windows=[90, 50, 20],
-            capital_default=20, icon_license_present=True),
+        navigation=dict(status='passed', fixed_structure_method=True, backtest_page=True,
+            requested_explanations_removed=True, retired_controls_absent=True, market_workspace=True,
+            capital_windows=[90, 50, 20], capital_default=20, icon_license_present=True),
         capital_history=dict(status='passed', windows=[90, 50, 20], exact_amount_and_scope=True,
             fixed_generation=True, cached_slices_no_reload=True, raw_unchanged=True, invalid_window_rejected=True),
         account_chart=dict(status='passed', http_gets=4, actual_fill_actions=['BUY', 'REDUCE', 'SELL'],
@@ -502,7 +501,7 @@ def verify_training_center(base: str) -> dict:
         raise RuntimeError("Installed reference defaults or registered parameter schema changed")
     if (set(by_key["device"].get("options", [])) != {"auto", "cuda", "mps", "cpu"}
             or set(by_key["horizon_sessions"].get("options", [])) != {10, 20}
-            or capabilities.get("actual_auto_device") not in {"cuda", "mps", "cpu"}
+            or str(capabilities.get("actual_auto_device") or "").split(":")[0] not in {"cuda", "mps", "cpu"}
             or capabilities.get("qualification", {}).get("publication_allowed") is not False
             or {stage["key"] for stage in capabilities.get("stages", []) if stage.get("trainable")} != {"reference_model"}):
         raise RuntimeError("Installed reference device/stage/qualification contract changed")

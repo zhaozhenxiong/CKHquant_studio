@@ -7,8 +7,10 @@ import gzip
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import sqlite3
+import time
 
 import numpy as np
 import pandas as pd
@@ -319,3 +321,121 @@ def test_actual_checkpoint_headers_miss_when_native_inputs_change(candidate, tmp
     with cache.NativeStructureCache(tmp_path / 'changed-input-cache.db') as store:
         store.store(one, record)
         assert store.lookup(two) is None
+
+
+def _second_candidate(tmp_path):
+    """Same shape as the candidate fixture, different prices and directory."""
+    dates = pd.bdate_range('2024-01-02', periods=85)
+    close = 22 + np.cos(np.arange(len(dates)) / 3) * 2 + np.arange(len(dates)) / 40
+    raw = pd.DataFrame({'symbol': '000001.SZ', 'date': dates, 'open': close * .999,
+        'high': close * 1.02, 'low': close * .98, 'close': close,
+        'volume': 1000000., 'amount': close * 1000000.,
+        'source': sorted(VERIFIED_SOURCES)[0], 'has_trade_price': 1})
+    root = tmp_path / 'producer-two'; root.mkdir()
+    raw_path = root / 'raw.parquet'; raw.to_parquet(raw_path, index=False)
+    features = build_features(raw)
+    for column in raw:
+        if column not in features: features[column] = raw[column].to_numpy(copy=True)
+    pack = build_native_evidence(features, market_dates=dates.strftime('%Y-%m-%d').tolist())
+    numeric = pack['frame'].drop(columns=[c for c in pack['frame'] if pack['frame'][c].map(lambda v: isinstance(v, (dict, list, tuple))).any()])
+    numeric.attrs = {}
+    numeric.to_parquet(root / 'features.parquet', index=False)
+    _save_native_pack(root / 'native.json.gz', {k: v for k, v in pack.items() if k != 'frame'})
+    series_hash = stable_hash(raw.to_csv(index=False))
+    record = {'symbol': '000001.SZ', 'raw_path': str(raw_path), 'raw_sha256': sha(raw_path.read_bytes()),
+        'raw_content_sha256': _raw_content_hash(raw), 'raw_series_hash': series_hash,
+        'raw_columns': list(raw), 'raw_rows': len(raw), 'raw_data_start': str(dates[0].date()),
+        'data_end': str(dates[-1].date()), 'raw_attrs': {'price_basis': 'unadjusted', 'legacy_fuyao_bars': 0,
+            'unverified_trade_price_bars': 0, 'volume_unit': 'shares', 'amount_unit': 'CNY', 'data_version': series_hash},
+        'liquidity_policy_hash': stable_hash({'policy': 'fixture'}), 'liquidity_sha256': stable_hash({'liquidity': 'fixture'}),
+        'liquidity_rows': len(raw), 'liquidity_eligible_sessions': len(raw), 'liquidity_path': str(root / 'liquidity.parquet'),
+        'path': str(root / 'features.parquet'), 'sha256': sha((root / 'features.parquet').read_bytes()),
+        'native_path': str(root / 'native.json.gz'), 'native_sha256': sha((root / 'native.json.gz').read_bytes()),
+        'native_encoding': 'gzip_json', 'native_config_hash': pack['config_hash'],
+        'native_schema_hash': pack['schema_hash'], 'rows': len(raw), 'raw_only_rebuild': True, 'reused_model_or_label': False}
+    calendar = dates.strftime('%Y-%m-%d').tolist()
+    header = {'calendar_hash': stable_hash(calendar), 'config_hash': stable_hash({'cfg': 'fixture'}),
+        'native_config_hash': pack['config_hash'], 'native_schema_hash': pack['schema_hash'],
+        'code_hashes': {'services/generator.py': stable_hash({'code': 'fixture'})},
+        'cpu_workers': 6, 'run_id': 'producer-two', 'prepare_batch_size': 360}
+    return record, cache.make_native_cache_identity(record, header, calendar)
+
+
+def _entry_bytes(entry):
+    sizes = {}
+    for path in (entry.features_path, entry.native_path):
+        if path: sizes[path] = Path(path).stat().st_size
+    return sum(sizes.values()), sizes
+
+
+def test_gc_evicts_oldest_entries_first_and_unlinks_unreferenced_objects(candidate, tmp_path):
+    record, header, calendar, identity = candidate
+    with cache.NativeStructureCache(tmp_path / 'cache.db') as store:
+        older = store.store(identity, record)
+        with store.connection:
+            store.connection.execute("UPDATE native_structure_entries SET created_at='2024-01-01 00:00:00' WHERE cache_key=?",
+                (older.cache_key,))
+        second_record, second_identity = _second_candidate(tmp_path)
+        newer = store.store(second_identity, second_record)
+        older_bytes, older_paths = _entry_bytes(older)
+        newer_bytes, _ = _entry_bytes(newer)
+        quota = older_bytes + newer_bytes - 1
+        report = store.gc(quota_bytes=quota)
+        assert report['evicted_entries'] == 1
+        assert store.lookup(identity) is None
+        survivor = store.lookup(second_identity)
+        assert survivor is not None and survivor.metadata == newer.metadata
+        for path, size in older_paths.items():
+            assert not Path(path).exists()
+        assert Path(survivor.features_path).is_file()
+        assert report['kept_bytes'] <= quota
+
+
+def test_gc_skips_entries_whose_objects_are_still_shared(candidate, tmp_path):
+    record, header, calendar, identity = candidate
+    with cache.NativeStructureCache(tmp_path / 'cache.db') as store:
+        older = store.store(identity, record)
+        with store.connection:
+            store.connection.execute("UPDATE native_structure_entries SET created_at='2024-01-01 00:00:00' WHERE cache_key=?",
+                (older.cache_key,))
+        # A distinct identity (different producer config) over the same verified blobs.
+        twin_header = {**header, 'config_hash': stable_hash({'cfg': 'twin'})}
+        twin_identity = cache.make_native_cache_identity(record, twin_header, calendar)
+        twin = store.store(twin_identity, record)
+        assert twin.features_path == older.features_path
+        total_bytes, _ = _entry_bytes(older)
+        report = store.gc(quota_bytes=total_bytes - 1)
+        assert report['evicted_entries'] == 0
+        assert store.lookup(identity) is not None
+        assert store.lookup(twin_identity) is not None
+        assert Path(older.features_path).is_file()
+
+
+def test_gc_keeps_everything_under_quota(candidate, tmp_path):
+    record, header, calendar, identity = candidate
+    with cache.NativeStructureCache(tmp_path / 'cache.db') as store:
+        store.store(identity, record)
+        report = store.gc()
+        assert report['evicted_entries'] == 0 and report['freed_bytes'] == 0
+        assert store.lookup(identity) is not None
+
+
+def test_gc_sweeps_orphan_objects_beyond_grace_and_drops_empty_shards(candidate, tmp_path):
+    record, header, calendar, identity = candidate
+    with cache.NativeStructureCache(tmp_path / 'cache.db') as store:
+        entry = store.store(identity, record)
+        object_path = Path(entry.features_path)
+        with store.connection:
+            store.connection.execute('DELETE FROM native_structure_files WHERE cache_key=?', (entry.cache_key,))
+            store.connection.execute('DELETE FROM native_structure_entries WHERE cache_key=?', (entry.cache_key,))
+        fresh = store.object_root / 'ab' / ('f' * 64)
+        fresh.parent.mkdir(parents=True, exist_ok=True)
+        fresh.write_bytes(b'in-flight object')
+        ancient = time.time() - 7200
+        os.utime(object_path, (ancient, ancient))
+        report = store.gc()
+        assert report['swept_orphan_bytes'] > 0
+        assert not object_path.exists()
+        assert fresh.is_file()  # inside the grace window: never swept
+        assert not object_path.parent.exists()
+        fresh.unlink(); fresh.parent.rmdir()

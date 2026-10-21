@@ -62,7 +62,7 @@ def test_click_only_window_switch_close_blank_frequency_dates_and_no_raw_fallbac
     run_js(r'''
 const fs=require('fs'),vm=require('vm'),path=require('path'),assert=require('node:assert/strict');
 const root=process.argv[1];require(path.join(root,'chart_evidence.js'));
-global.KHQuantMarkers=require(path.join(root,'chart_markers.js'));require(path.join(root,'wyckoff_markers.js'));
+global.KHQuantMarkers=require(path.join(root,'chart_markers.js'));require(path.join(root,'wyckoff_markers.js'));require(path.join(root,'ict_markers.js'));
 const elements=new Map(),windowListeners={},documentListeners={};
 function newElement(tag='div') {return {tag,dataset:{},style:{},checked:true,hidden:false,disabled:false,
   clientWidth:145,clientHeight:450,offsetWidth:460,offsetHeight:500,value:'',textContent:'',innerHTML:'',children:[],attributes:{},listeners:{},

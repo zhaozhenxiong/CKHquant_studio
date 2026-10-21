@@ -663,7 +663,10 @@ def _checkpoint_native_worker(payload):
 def _native_file_lock(root, filename, *, blocking=False):
     """Persistent lock inode; the OS releases ownership after process exit."""
     path=Path(root)/'reports'/filename
-    if not path.parent.is_dir(): raise ValueError('native source run does not exist')
+    if not Path(root).is_dir(): raise ValueError('native source run does not exist')
+    # Run subdirectories are created on demand since P2-8; the run root is the
+    # existence proof, reports/ materializes here.
+    path.parent.mkdir(parents=True, exist_ok=True)
     handle=os.fdopen(os.open(path,os.O_RDWR|os.O_CREAT,0o600),'r+b');locked=False
     try:
         if path.stat().st_size==0:

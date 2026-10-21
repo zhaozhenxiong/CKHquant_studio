@@ -514,7 +514,7 @@ def detail(board_id: str, request: Request, generation_id: str | None = None):
 class SyncSpec(BaseModel):
     scope: Literal['full'] | None = None
     resume_sync_id: str | None = None
-    cpu_workers: int = Field(default=1, ge=1, le=2)
+    cpu_workers: int | None = Field(default=None, ge=1, le=24)
     stock_batch_size: int = Field(default=360, ge=1, le=2000)
 
 

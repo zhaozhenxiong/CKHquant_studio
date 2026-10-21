@@ -131,6 +131,6 @@ def test_batch_cli_options_and_bounded_settings(monkeypatch):
     monkeypatch.setenv("KHQUANT_CPU_WORKERS", "3")
     monkeypatch.setenv("KHQUANT_GPU_BATCH_SIZE", "16")
     assert batch_settings() == (3, 16)
-    for workers, size in ((0, 16), (17, 16), (4, 0), (4, 129), (1.5, 16), (True, 16)):
+    for workers, size in ((0, 16), (25, 16), (4, 0), (4, 129), (1.5, 16), (True, 16)):
         with pytest.raises(ValueError):
             batch_settings(workers, size)

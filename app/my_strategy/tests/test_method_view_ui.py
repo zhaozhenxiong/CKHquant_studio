@@ -6,7 +6,7 @@ import pytest
 
 from test_czsc_display_dates_ui import HARNESS, STATIC
 
-SETUP = HARNESS.replace('populateResearchModels};', 'populateResearchModels,prepareMethodLayers,renderEvents,methodEvidenceResult,invalidateMethodPresentation,loadScanPage,renderScan,showResult};') + r'''
+SETUP = HARNESS.replace('applyResearchContext};', 'applyResearchContext,prepareMethodLayers,renderEvents,methodEvidenceResult,invalidateMethodPresentation,loadScanPage,renderScan,showResult};') + r'''
 chart.remove=()=>{};scale.setVisibleRange=()=>{};ResizeObserver.prototype.disconnect=()=>{};
 const memory=new Map();global.sessionStorage={getItem:key=>memory.get(key)||null,setItem:(key,value)=>memory.set(key,String(value))};
 vm.runInThisContext(fs.readFileSync(path.join(process.argv[1],'prediction_chart.js'),'utf8'));
@@ -62,26 +62,28 @@ let renders=[];KHQuantPredictionChart.create=()=>({render:(value,api)=>renders.p
 KHQuantMethodPresentation.analysisChart({...result,method_view:{...view,valid:false,forecast_valid:false,status:'unavailable'}},()=>{throw Error('unexpected');});
 assert.equal(renders[0].result_ref.cache_key,'synthetic-ref');assert(element('analysis-prediction-summary').textContent.includes('方法不可用'));assert(element('analysis-prediction-summary').textContent.includes('预测路径质量不足'));assert.equal(KHQuantChartEvidence.methodMarkerInputs({...result,method_view:{...view,valid:false,forecast_valid:false,status:'unavailable'}}).length,0);
 KHQuantMethodPresentation.analysisChart(result,()=>{}, {dirty:true});assert(element('analysis-prediction').hidden);
-workbench.prepareMethodLayers(result);assert(element('layer-method').checked);assert(!element('layer-sources').checked);
-workbench.prepareMethodLayers({analysis_method:'structure'});assert(!element('layer-method').checked);assert(element('layer-sources').checked);
+workbench.prepareMethodLayers(result);assert(!element('layer-sources').checked,'有效组合方法结果默认隐藏来源层');
+workbench.prepareMethodLayers({analysis_method:'structure'});assert(element('layer-sources').checked,'纯结构结果显示来源层');
 ''')
 
 
 def test_board_candidates_require_explicit_selection_and_frozen_context_drives_draft():
     run(r'''
-KHQuantBoardMethods.onRoute(true);await settle();assert.equal(readCalls.length,1);assert.equal(boardMethods.state.result,null);
+await boardMethods.load({method,as_of:cutoff,method_context:context});assert.equal(readCalls.length,1);assert.equal(boardMethods.state.result,null);
 await boardMethods.chooseRun('synthetic-run');assert.equal(boardMethods.state.result,summary);
 assert(element('board-method-context').textContent.includes('32 条路径'));assert(element('board-method-summary').innerHTML.includes('5,000'));
 await boardMethods.openBoard(board.board_id);assert(element('board-method-members').innerHTML.includes('带入分析'));
-element('analysis-samples').value='8';boardMethods.draft({symbol:'000001.SZ'});
-assert.equal(element('analysis-samples').value,'32');assert.equal(element('analysis-score-model').value,'synthetic-model');assert.equal(element('analysis-end').value,cutoff);assert.equal(lastAnalysisQuery,undefined);
+element('analysis-start').value='1999-01-01';boardMethods.draft({symbol:'000001.SZ'});
+assert.equal(element('analysis-symbol').value,'000001.SZ');assert.equal(element('analysis-end').value,cutoff);
+assert.equal(element('analysis-start').value,'','保存上下文没有起始日时草稿不臆造');
+assert.equal(element('analysis-score-model').value,'','方法固定为结构与量价，不再带入评分模型');
 assert.equal(location.hash,'analysis');assert(readCalls.every(call=>!call.options.method||call.options.method==='GET'));
 '''.replace('assert.equal(lastAnalysisQuery,undefined);','assert.equal(globalThis.lastAnalysisQuery,undefined);'))
 
 
 def test_board_rejects_wrong_identity_and_older_response_after_method_switch():
     run(r'''
-KHQuantBoardMethods.onRoute(true);await settle();let finish;readAnswer=async()=>new Promise(resolve=>finish=resolve);
+await boardMethods.load({method,as_of:cutoff,method_context:context});let finish;readAnswer=async()=>new Promise(resolve=>finish=resolve);
 const pending=boardMethods.chooseRun('synthetic-run');await settle();
 readAnswer=async()=>({selection:{method:'structure_kronos',as_of:cutoff},runs:[]});
 await boardMethods.load({method:'structure_kronos',as_of:cutoff,method_context:{analysis_method:'structure_kronos'}});
@@ -92,16 +94,21 @@ readAnswer=async()=>({...summary,selection:{...summary.selection,as_of:'2000-12-
 
 def test_scan_saved_match_checks_actual_parameters_and_new_full_population_filter():
     run(r'''
+element('scan-start').value='2000-01-01';element('scan-end').value=cutoff;
+workbench.state.scan={analysis_method:'structure',data_end:cutoff,as_of:cutoff,run_id:'structure-run',method_context:{analysis_method:'structure',start:'2000-01-01'},rows:[],coverage:{requested:5000},scan_view:{paged:true,total:5000,total_rows:5000}};
+assert.equal(KHQuantMethods.scanSelection().run_id,'structure-run');
+element('scan-start').value='1999-01-01';assert.equal(KHQuantMethods.scanSelection().run_id,null,'草稿日期与保存结果不一致时不隐含选择');
+element('scan-start').value='2000-01-01';assert.equal(KHQuantMethods.scanSelection().run_id,'structure-run');
 workbench.state.scan={...result,run_id:'synthetic-run',rows:[],coverage:{requested:5000},scan_view:{paged:true,total:5000,total_rows:5000}};
-assert.equal(KHQuantMethods.scanSelection().run_id,'synthetic-run');element('scan-samples').value='8';assert.equal(KHQuantMethods.scanSelection().run_id,null);element('scan-samples').value='32';
+assert.equal(KHQuantMethods.scanSelection().run_id,null,'固定结构方法下保存的预测方法扫描不与当前草稿匹配，仅只读浏览');
 element('scan-filter').value='watch';readAnswer=async url=>{assert(url.includes('/api/boards/method-scans/synthetic-run/stocks?'));assert(url.includes('category=wait'));return {...workbench.state.scan,population_summary:{counts},rows:[{symbol:'000001.SZ',method_view:{...view,direction:'WAIT'},method_evaluation:{method,status:'complete'}}],scan_view:{paged:true,total:2100,total_rows:5000}};};
-await workbench.loadScanPage();assert(element('scan-method-summary').innerHTML.includes('5,000'));assert(element('scan-method-summary').innerHTML.includes('2,100'));assert.equal(element('scan-count').textContent,'2,100');assert.equal(workbench.state.scan.scan_view.total_rows,5000);assert.equal(workbench.state.scan.population_summary.counts.expected,5000);assert(element('scan-page-label').textContent.includes('2,100'));
+await workbench.loadScanPage();assert(element('scan-coverage').textContent.includes('5,000'));assert.equal(element('scan-count').textContent,'2,100');assert.equal(workbench.state.scan.scan_view.total_rows,5000);assert.equal(workbench.state.scan.population_summary.counts.expected,5000);assert(element('scan-page-label').textContent.includes('2,100'));
 ''')
 
 
 def test_membership_change_is_rejected_without_replacing_selected_snapshot():
     run(r'''
-KHQuantBoardMethods.onRoute(true);await settle();await boardMethods.chooseRun('synthetic-run');
+await boardMethods.load({method,as_of:cutoff,method_context:context});await boardMethods.chooseRun('synthetic-run');
 readAnswer=async()=>({...summary,identity:{summary_sha256:'changed-membership'},board,rows:[],pagination:{total:0,page_size:40}});
 await boardMethods.openBoard(board.board_id);assert.equal(boardMethods.state.members,null);assert(element('board-method-member-state').textContent.includes('快照已变化'));assert.equal(boardMethods.state.result.identity.summary_sha256,'synthetic-membership-sha');
 ''')
@@ -120,37 +127,49 @@ assert(html.includes('截止日方向参考'));assert(html.includes('同日来�
 def test_method_event_list_tracks_enabled_layers_without_relabeling_source_history():
     run(r'''
 const source={symbol:result.symbol,reference_layer:'source',source:'structure',source_label:'结构',action:'SELL',reference_only:true,confirmed:true,reference_price:9,reference_price_date:'2000-12-29',date:'2000-12-29',first_available_at:'2000-12-29T15:00:00+08:00'};
-workbench.state.analysis={...result,source_reference_points:[source]};workbench.state.query={symbol:result.symbol,end:cutoff};workbench.prepareMethodLayers(result);
+workbench.state.analysis={...result,source_reference_points:[source],frequencies:{'日线':{bars:[{time:cutoff,open:1,high:1,low:1,close:1,volume:100,is_closed:true}],indicators:{rows:[]}}},chart_evidence:{rows:[]}};
+workbench.state.query={symbol:result.symbol,end:cutoff};element('view-analysis').hidden=false;workbench.prepareMethodLayers(result);
 workbench.renderEvents();assert(element('event-list').innerHTML.includes('合成均线方法'));assert(!element('event-list').innerHTML.includes('结构来源'));assert.equal(element('event-locate-s').disabled,true);
-element('layer-method').checked=false;workbench.renderEvents();assert(!element('event-list').innerHTML.includes('合成均线方法'));
+workbench.invalidateMethodPresentation();assert(!element('event-list').innerHTML.includes('合成均线方法'),'草稿参数变化后方法层失效，不再显示方法事件');
 element('layer-sources').checked=true;workbench.renderEvents();assert(element('event-list').innerHTML.includes('结构来源'));assert(!element('event-list').innerHTML.includes('合成均线方法'));assert.equal(element('event-locate-s').disabled,false);
 ''')
 
 
 def test_saved_null_model_and_zero_seed_replace_stale_drafts_explicitly():
     run(r'''
-const source={...context,score_model_id:null,seed:0,start:'2000-01-01'};
-for(const prefix of ['analysis','scan']){element(prefix+'-score-model').value='previous-model';element(prefix+'-seed').value='99';element(prefix+'-start').value='1999-01-01';}
-KHQuantMethods.adoptScanContext(source,cutoff);assert.equal(element('scan-score-model').value,'');assert.equal(element('scan-seed').value,'0');assert.equal(element('scan-start').value,'2000-01-01');
-KHQuantMethods.draftAnalysis('000001.SZ',cutoff,source,'synthetic-no-model-run');const actual=KHQuantMethods.analysisContext();assert.equal(actual.score_model_id,undefined);assert.equal(actual.seed,0);assert.equal(actual.start,'2000-01-01');assert.equal(actual.end,cutoff);assert.equal(readCalls.length,0);
-KHQuantMethods.draftAnalysis('000001.SZ',cutoff,{...source,start:null,device:null},'synthetic-no-start-run');assert.equal(element('analysis-start').value,'');assert.equal(element('analysis-device').value,'auto');
+element('scan-start').value='1999-01-01';element('analysis-start').value='1999-01-01';
+KHQuantMethods.adoptScanContext({...context,start:'2000-01-01'},cutoff);
+assert.equal(element('scan-start').value,'2000-01-01');assert.equal(element('scan-end').value,cutoff);
+KHQuantMethods.draftAnalysis('000001.SZ',cutoff,{...context,score_model_id:null,seed:0,start:'2000-01-01'},'synthetic-no-model-run');
+const actual=KHQuantMethods.analysisContext();
+assert.equal(actual.score_model_id,undefined);assert.equal(actual.seed,undefined,'固定方法草稿不再携带评分模型与种子');
+assert.equal(actual.start,'2000-01-01');assert.equal(actual.end,cutoff);assert.equal(actual.analysis_method,'legacy_reference');
+assert.equal(element('analysis-symbol').value,'000001.SZ');assert.equal(element('analysis-start').value,'2000-01-01');assert.equal(readCalls.length,0);
+KHQuantMethods.draftAnalysis('000001.SZ',cutoff,{...context,start:null,device:null},'synthetic-no-start-run');assert.equal(element('analysis-start').value,'','起始日期为空时不臆造');
 ''')
 
 
 def test_hidden_board_summary_cannot_overwrite_new_stock_draft_and_return_can_retry():
     run(r'''
-KHQuantBoardMethods.onRoute(true);await settle();let finish;const previous=readAnswer;readAnswer=async()=>new Promise(resolve=>finish=resolve);
-const pending=boardMethods.chooseRun('synthetic-run');await settle();KHQuantBoardMethods.onRoute(false);element('scan-samples').value='8';
-finish(summary);await pending;assert.equal(element('scan-samples').value,'8');assert.equal(boardMethods.state.result,null);
-readAnswer=previous;const before=readCalls.length;KHQuantBoardMethods.onRoute(true);await settle();assert(readCalls.length>before);assert.equal(boardMethods.state.result,null);await boardMethods.chooseRun('synthetic-run');assert.equal(element('scan-samples').value,'32');assert.equal(boardMethods.state.result,summary);
+await boardMethods.load({method,as_of:cutoff,method_context:context});let finish;const previous=readAnswer;readAnswer=async()=>new Promise(resolve=>finish=resolve);
+const pending=boardMethods.chooseRun('synthetic-run');await settle();KHQuantBoardMethods.onRoute(false);element('scan-start').value='1999-01-01';
+finish(summary);await pending;assert.equal(element('scan-start').value,'1999-01-01','隐藏面板的迟到响应不改写当前扫描草稿');assert.equal(boardMethods.state.result,null);
+readAnswer=previous;KHQuantBoardMethods.onRoute(true);await settle();
+assert(element('board-method-state').textContent.includes('结构与量价'),'固定结构方法下板块方法面板提示查看原生来源');
+assert.equal(readCalls.length,2,'固定方法下路由不再发起方法扫描请求');
+await boardMethods.load({method,as_of:cutoff,method_context:context});await boardMethods.chooseRun('synthetic-run');
+assert.equal(element('scan-end').value,cutoff);assert.equal(boardMethods.state.result,summary,'显式重试仍可读取保存证据');
 ''')
 
 
 def test_saved_scan_start_and_usage_changes_do_not_implicitly_select_old_run():
     run(r'''
-const saved={...context,start:'2000-01-01',usage_mode:'historical'};workbench.state.scan={...result,run_id:'synthetic-run',method_context:saved};KHQuantMethods.adoptScanContext(saved,cutoff);assert.equal(KHQuantMethods.scanSelection().run_id,'synthetic-run');
+const saved={analysis_method:'structure',start:'2000-01-01',usage_mode:'historical'};
+element('scan-start').value='2000-01-01';element('scan-end').value=cutoff;
+workbench.state.scan={analysis_method:'structure',data_end:cutoff,as_of:cutoff,run_id:'structure-run',method_context:saved,rows:[]};
+assert.equal(KHQuantMethods.scanSelection().run_id,'structure-run');
 element('scan-start').value='1999-01-01';assert.equal(KHQuantMethods.scanSelection().run_id,null);assert.equal(KHQuantMethods.scanSelection().method_context.start,'1999-01-01');
-KHQuantMethods.adoptScanContext({...saved,usage_mode:'forward'},cutoff);assert.equal(KHQuantMethods.scanSelection().run_id,null);
-KHQuantMethods.adoptScanContext({...context,start:null},cutoff);workbench.state.scan.method_context={...context,start:''};assert.equal(KHQuantMethods.scanSelection().run_id,'synthetic-run');
-element('scan-budget').value='400';assert.equal(KHQuantMethods.scanSelection().run_id,'synthetic-run','execution budget is not a saved-evidence mismatch');
+KHQuantMethods.adoptScanContext(saved,cutoff);assert.equal(KHQuantMethods.scanSelection().run_id,'structure-run','恢复相同日期后重新匹配保存结果');
+KHQuantMethods.adoptScanContext({...saved,start:null},cutoff);workbench.state.scan.method_context={...saved,start:''};assert.equal(KHQuantMethods.scanSelection().run_id,'structure-run');
+element('scan-end').value='2000-12-29';assert.equal(KHQuantMethods.scanSelection().run_id,null,'截止日变化后不隐含选择旧运行');
 ''')

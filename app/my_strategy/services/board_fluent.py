@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import inspect
+import math
 from pathlib import Path
 import time
 
@@ -12,7 +13,7 @@ from my_strategy.core.paths import BASIC_KB_DB_PATH, DATA_ROOT
 from my_strategy.core.run_context import stable_hash
 from my_strategy.services import board_features as mathematics
 from my_strategy.services.board_calculation_scope import (CALCULATION_SCOPE, calculation_membership,
-    calculation_contract, is_calculation_symbol)
+    calculation_contract)
 from my_strategy.services.czsc_trend_support import VERIFIED_SOURCES, _calendar
 from my_strategy.storage.board_fluent import BoardFluentStore, RANK_POLICY, digest
 from my_strategy.storage.board_knowledge import BoardKnowledgeStore
@@ -48,12 +49,19 @@ def source_witness(*,raw_db_path=None,kb_db_path=None):
 
 
 def latest_qualified_price_date(raw_db_path=None):
+    # Latest day the calculation universe covers, not a single-stock bump: one
+    # refreshed stock must not move board builds onto a day peers lack. The
+    # majority threshold stays permissive because per-stock missing prices on
+    # the target day are a supported, explicitly reported board outcome.
+    scope="(stock GLOB '6?????.SH' OR stock GLOB '0?????.SZ' OR stock GLOB '3?????.SZ')"
     with _connection(raw_db_path) as connection:
-        rows=connection.execute('SELECT stock,MAX(date) FROM stock_daily_normalized WHERE has_trade_price=1 AND source IN ('+
-            ','.join('?' for _ in VERIFIED_SOURCES)+') GROUP BY stock',sorted(VERIFIED_SOURCES)).fetchall()
-        day=max((row[1] for row in rows if row[1] and is_calculation_symbol(row[0])),default=None)
-    if not day:raise ValueError('no qualified local price date')
-    return day
+        rows=connection.execute('SELECT date,COUNT(DISTINCT stock) FROM stock_daily_normalized WHERE has_trade_price=1 AND source IN ('+
+            ','.join('?' for _ in VERIFIED_SOURCES)+') AND '+scope+' GROUP BY date ORDER BY date DESC LIMIT 15',sorted(VERIFIED_SOURCES)).fetchall()
+    if not rows:raise ValueError('no qualified local price date')
+    reference=max(row[1] for row in rows);threshold=max(1,math.ceil(reference*.5))
+    for day,count in rows:
+        if count>=threshold:return day
+    return max(rows,key=lambda row:row[1])[0]
 
 
 def freshness_status(*,fluent_db_path=None,raw_db_path=None,kb_db_path=None,source_root=None,native_config=None):

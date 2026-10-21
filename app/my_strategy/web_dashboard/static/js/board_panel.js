@@ -30,7 +30,7 @@
   }
   function selectTab(value) {
     const tab=value===true?'board':value===false?'stock':value, board=tab==='board';
-    for(const name of ['stock','backtest','board']){
+    for(const name of ['stock','board']){
       const panel=$(`scan-${name}-panel`),button=$(`scan-${name}-tab`),selected=tab===name;
       if(panel)panel.hidden=!selected;
       if(button){button.setAttribute('aria-selected',String(selected));button.tabIndex=selected?0:-1;}
@@ -45,7 +45,8 @@
   function showBacktest(){
     const target=new URL(location.href);target.searchParams.delete('board');
     history.replaceState(history.state,'',target.pathname+target.search+target.hash);
-    selectTab('backtest');
+    if(location.hash.replace(/^#/,'')==='backtest')globalThis.KHQuantMarketWorkspace?.onBacktest?.();
+    else location.hash='backtest';
   }
   function renderStatus(status) {
     $('board-status').classList.remove('task-error');
@@ -283,12 +284,12 @@
     else host.append(node('p','历史原范围：成员与统计保持原发布版本，不按当前范围改写。','subtle'));
     metrics(host,[['涨跌 1 / 5 / 20 日',`${percent(row.board_return_1)} / ${percent(row.board_return_5)} / ${percent(row.board_return_20)}`],['上涨成员',percent(row.board_advance_ratio)],['站上 MA20',percent(row.board_above_ma20_ratio)],['20 日突破',percent(row.board_breakout20_ratio)],['成交额',amount(row.board_amount)],['相对成交额 20 日',numeric(row.board_relative_amount20)],['20 日波动',percent(row.board_volatility20)]]);
     const structures=row.native_structure || [];
-    host.append(node('h4','结构与威科夫量价'));
+    host.append(node('h4','结构 · 威科夫量价 · ICT 流动性'));
     if(!structures.length)host.append(node('p','本板块结构摘要待补齐，可先预览缺口再执行。'));
     if(structures.length && row.native_component_complete===false)host.append(node('p','仅显示已核验成员，完整覆盖见下方；全市场结构仍有缺口，未发布全量完成标记。','subtle'));
     structures.forEach(s=>{
       if(s.structure_basis==='member_native') {
-        [['structure','CZSC 成员结构'],['wyckoff','威科夫成员量价']].forEach(([source,label])=>{
+        [['structure','CZSC 成员结构'],['wyckoff','威科夫成员量价'],['ict','ICT 成员流动性']].forEach(([source,label])=>{
           host.append(node('h5',label));
           metrics(host,[['有效成员覆盖',`${s[source+'_eligible_members'] ?? '—'}/${s.expected_members ?? '—'} · ${percent(s[source+'_coverage'])}`],['买方 / 卖方占比',`${percent(s[source+'_buy_ratio'])} / ${percent(s[source+'_sell_ratio'])}`],['买方 / 卖方均分',`${numeric(s[source+'_buy_score_mean'])} / ${numeric(s[source+'_sell_score_mean'])}`],['活跃买方 / 卖方事件',`${s[source+'_active_buy_event_ids']?.length ?? '—'} / ${s[source+'_active_sell_event_ids']?.length ?? '—'}`]]);
           if(!s[source+'_available'])host.append(node('p','有效成员不足 5 个或覆盖不足 80%，评分和占比保持缺失。','subtle'));
@@ -415,11 +416,10 @@
     reuse_today:$('board-refresh-reuse-today')?.checked ?? true,
     min_interval:1.3
   }));$('board-detail-close').addEventListener('click',closeDetail);
-  $('scan-backtest-tab')?.addEventListener('click',showBacktest);
-  for(const name of ['stock','backtest','board'])$('scan-'+name+'-tab')?.addEventListener('keydown',event=>{
-    const names=['stock','backtest','board'],index=names.indexOf(name),target=event.key==='ArrowRight'?names[(index+1)%3]:event.key==='ArrowLeft'?names[(index+2)%3]:event.key==='Home'?'stock':event.key==='End'?'board':null;
+  for(const name of ['stock','board'])$('scan-'+name+'-tab')?.addEventListener('keydown',event=>{
+    const names=['stock','board'],index=names.indexOf(name),target=event.key==='ArrowRight'?names[(index+1)%2]:event.key==='ArrowLeft'?names[(index+1)%2]:event.key==='Home'?'stock':event.key==='End'?'board':null;
     if(target){event.preventDefault();$('scan-'+target+'-tab').click();$('scan-'+target+'-tab').focus();}
   });
-  const panel={showStock,showBacktest,onRoute(){const wasLoaded=loaded;const saved=sessionStorage.getItem('khquant_scan_tab');const desired=new URLSearchParams(location.search).get('board')==='1'?'board':['stock','backtest','board'].includes(saved)?saved:'stock';selectTab(desired);if(desired==='board' && wasLoaded)refresh().catch(error);},refresh,async retryTask(id){const value=await request(`/api/boards/jobs/${encodeURIComponent(id)}`);selectTab(true);location.hash='scan';renderJob(value);},showResult(result){selectTab(true);refresh().catch(error);request('/api/boards/jobs').then(async data=>{const saved=(data.jobs || []).find(x=>x.run_id===result.run_id);if(saved)renderJob(await request(`/api/boards/jobs/${encodeURIComponent(saved.job_id)}`));}).catch(error);}};
+  const panel={showStock,showBacktest,onRoute(){const wasLoaded=loaded;const saved=sessionStorage.getItem('khquant_scan_tab');const desired=new URLSearchParams(location.search).get('board')==='1'?'board':['stock','board'].includes(saved)?saved:'stock';selectTab(desired);if(desired==='board' && wasLoaded)refresh().catch(error);},refresh,async retryTask(id){const value=await request(`/api/boards/jobs/${encodeURIComponent(id)}`);selectTab(true);location.hash='scan';renderJob(value);},showResult(result){selectTab(true);refresh().catch(error);request('/api/boards/jobs').then(async data=>{const saved=(data.jobs || []).find(x=>x.run_id===result.run_id);if(saved)renderJob(await request(`/api/boards/jobs/${encodeURIComponent(saved.job_id)}`));}).catch(error);}};
   globalThis.KHQuantBoardPanel=panel;panel.onRoute();
 })();

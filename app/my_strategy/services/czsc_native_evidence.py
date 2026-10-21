@@ -7,7 +7,6 @@ Continuous W scores are rule strength, never a probability or a fresh trigger.
 """
 from __future__ import annotations
 
-import copy
 from dataclasses import dataclass
 import hashlib
 import re
@@ -19,10 +18,33 @@ import pandas as pd
 from my_strategy.adapters.czsc_adapter import engine_contract
 from my_strategy.core.run_context import stable_hash
 from my_strategy.services.czsc_analysis import CzscSession, _pen_key, strategy_config
-from my_strategy.services.czsc_trend_support import VERIFIED_SOURCES, _json
+from my_strategy.services.czsc_trend_support import VERIFIED_SOURCES, _json, copy_json
 from my_strategy.services.czsc_market_features import _validate_input
 from my_strategy.services.czsc_price_volume_features import prepare_wyckoff_inputs, get_wyckoff_profile, WYCKOFF_SCHEMA_HASH
 from my_strategy.services.czsc_price_volume_events import event_config
+from my_strategy.services.czsc_ict_events import ICT_DEFAULT_CONFIG, ICT_SCHEMA_HASH, ICT_SEMANTICS, ict_config, ict_evidence
+
+_NATIVE_STATE_FORMAT = "native_evidence_state_v3"
+
+
+def _bars_prefix_hash(bars: pd.DataFrame) -> str:
+    """Column-wise row-hash prefix guard; much cheaper than JSON records.
+
+    Covers exactly the validated input rows (columns, dtypes, cell values) the
+    evidence families read, like the pack-level frame hash; object columns
+    that cannot be hashed row-wise fall back to canonical JSON.
+    """
+    digest = hashlib.sha256()
+    digest.update("\x1f".join(map(str, bars.columns)).encode("utf-8"))
+    for column in bars.columns:
+        series = bars[column]
+        digest.update(b"\x1e")
+        digest.update(str(series.dtype).encode("utf-8"))
+        try:
+            digest.update(pd.util.hash_pandas_object(series, index=False).to_numpy().tobytes())
+        except TypeError:
+            digest.update(stable_hash(series.tolist()).encode("utf-8"))
+    return digest.hexdigest()
 
 NATIVE_EVIDENCE_VERSION = "native_price_volume_evidence"
 STRUCTURE_RULE_VERSION = "confirmed_structure_rules"
@@ -68,6 +90,15 @@ NATIVE_SEMANTICS = {
         "stop_price": "raw_event_stop_without_ATR_buffer",
         "risk_stop_price": "raw_stop_minus_BUY_plus_SELL_.25_origin_prior_ATR_frozen_once",
         "snapshot": "current_available_at_separate_from_origin_observed_at"},
+    "event_ict": {"event_schema_hash": ICT_SCHEMA_HASH,
+        "origin": "carreypro/ict-trading-model_MIT_causal_daily_state_machine_port",
+        "events": "ict_sweep_pending;ict_setup_confirmed_on_retrace;ict_setup_invalidated_directional",
+        "boundary": "sweep_extreme;post_confirmation_close_beyond_extreme_emits_directional_fact",
+        "pending_expiry": "confirmation_window_closed_or_no_trade_terminal",
+        "stop_price": "raw_sweep_extreme_without_ATR_buffer",
+        "risk_stop_price": "raw_stop_minus_BUY_plus_SELL_.25_origin_prior_ATR_frozen_once",
+        "snapshot": "current_available_at_separate_from_origin_observed_at",
+        "semantics": ICT_SEMANTICS, "config": ICT_DEFAULT_CONFIG},
     "config": DEFAULT_NATIVE_CONFIG,
 }
 NATIVE_SCHEMA_HASH = stable_hash(NATIVE_SEMANTICS)
@@ -280,7 +311,7 @@ def _structure_evidence(bars: pd.DataFrame, raw_quality: np.ndarray, metrics: pd
     if resume_state:
         start_index=resume_state['rows']
         if not 0 < start_index < len(bars): raise ValueError('native continuation must append observed bars')
-        seen,zone_seen,active,invalidated=[copy.deepcopy(resume_state[key]) for key in ('seen','zone_seen','active','invalidated')]
+        seen,zone_seen,active,invalidated=[copy_json(resume_state[key]) for key in ('seen','zone_seen','active','invalidated')]
     source_bad = ~bars["source"].fillna("").astype(str).isin(VERIFIED_SOURCES).to_numpy() if "source" in bars else np.ones(len(bars), bool)
     trade_bad = ~pd.to_numeric(bars["has_trade_price"], errors="coerce").eq(1).to_numpy() if "has_trade_price" in bars else np.ones(len(bars), bool)
     quantity = bars[["volume", "amount"]].to_numpy(dtype=float)
@@ -315,7 +346,7 @@ def _structure_evidence(bars: pd.DataFrame, raw_quality: np.ndarray, metrics: pd
             first = item["dependency_start_index"]
             span = calendar.span(first, i)
             if span["dependency_calendar_complete"] and bad_prefix[i + 1] == bad_prefix[first]:
-                complete_zones.append({**copy.deepcopy(item), **span})
+                complete_zones.append({**copy_json(item), **span})
         zone = next(iter(reversed(complete_zones)), None)
         # Geometry is causal and retained even when native's newest zone is forming.
         if zone:
@@ -398,7 +429,7 @@ def _structure_evidence(bars: pd.DataFrame, raw_quality: np.ndarray, metrics: pd
                 dependency_start = min(dependency_start, int(bars.date.searchsorted(pd.Timestamp(fact["dependency_start"]))))
         current_span = calendar.span(dependency_start, i)
         eligible = bool(raw_quality[i] and current_span["dependency_calendar_complete"] and bad_prefix[i + 1] == bad_prefix[dependency_start])
-        supports = (copy.deepcopy(list(active.values())) if detail else list(active.values())) if eligible else []
+        supports = (copy_json(list(active.values())) if detail else list(active.values())) if eligible else []
         buys = [fact for fact in supports if fact["side"] == "BUY"]
         sells = [fact for fact in supports if fact["side"] == "SELL"]
         zone_buy = bool(zone and close >= zone["resistance_high"])
@@ -414,7 +445,7 @@ def _structure_evidence(bars: pd.DataFrame, raw_quality: np.ndarray, metrics: pd
                  "structure_confirmed_at": max([fact["first_confirmed_at"] for fact in supports] +
                      ([zone["first_confirmed_at"]] if zone else []), default=None),
                  "buy_score": float(buy_strength) if eligible else None, "sell_score": float(sell_strength) if eligible else None,
-                 "current_valid_zone": copy.deepcopy(zone), "native_labels": current_labels}
+                 "current_valid_zone": copy_json(zone), "native_labels": current_labels}
         state.update(current_span)
         evaluations.append({"source_id": "structure", "family": "structure_native", "version": STRUCTURE_RULE_VERSION,
             "date": date, "available_at": available, "snapshot_at": available, "input_eligible": eligible,
@@ -424,7 +455,7 @@ def _structure_evidence(bars: pd.DataFrame, raw_quality: np.ndarray, metrics: pd
             "active_buy_event_ids": [fact["event_id"] for fact in buys], "active_sell_event_ids": [fact["event_id"] for fact in sells],
             "invalidated_event_ids": list(invalidated) if detail else [], "invalidations_at_day": invalidations,
             "reason_codes": [] if eligible else ["native_structure_input_ineligible", *([] if current_span["dependency_calendar_complete"] else ["native_structure_dependency_calendar_incomplete"])]})
-        daily_events.append(copy.deepcopy(new) if detail else [])
+        daily_events.append(copy_json(new) if detail else [])
     _check_cancel(cancel_check)
     if state_sink is not None:
         state_sink.update(rows=len(bars), session=dump_session(session), seen=seen,
@@ -441,7 +472,7 @@ def _wyckoff_evidence(bars: pd.DataFrame, legacy: pd.DataFrame, metrics: pd.Data
     start_index=0
     if resume_state:
         start_index=resume_state['rows']
-        pending,active,invalidated,origin_index=[copy.deepcopy(resume_state[key]) for key in ('pending','active','invalidated','origin_index')]
+        pending,active,invalidated,origin_index=[copy_json(resume_state[key]) for key in ('pending','active','invalidated','origin_index')]
         if not 0<start_index<len(bars) or len(legacy)!=len(bars)-start_index:
             raise ValueError('Native Wyckoff state requires aligned append')
     for i, row in enumerate(legacy.to_dict(orient="records"),start=start_index):
@@ -507,7 +538,7 @@ def _wyckoff_evidence(bars: pd.DataFrame, legacy: pd.DataFrame, metrics: pd.Data
             invalidations.extend(_invalidate(active, invalidated, matching, available, "legacy_pending_invalidated"))
         supports = []
         for item in active.values():
-            snapshot = copy.deepcopy(item) if detail else dict(item)
+            snapshot = copy_json(item) if detail else dict(item)
             age = i - origin_index[item["event_id"]]
             strength = _W_WEIGHTS[item["event_type"]] * max(0., 1. - age / settings["event_score_decay_bars"])
             snapshot.update(snapshot_at=available, current_available_at=available, age_bars=age,
@@ -539,7 +570,7 @@ def _wyckoff_evidence(bars: pd.DataFrame, legacy: pd.DataFrame, metrics: pd.Data
             "active_sell_event_ids": [item["event_id"] for item in sells], "invalidated_event_ids": list(invalidated) if detail else [],
             "invalidations_at_day": invalidations,
             "reason_codes": list(row["wyckoff_reason_codes"]) if not eligible else [] if continuous else ["current_volume_metrics_unavailable"]})
-        daily_events.append(copy.deepcopy(new) if detail else [])
+        daily_events.append(copy_json(new) if detail else [])
     if state_sink is not None:
         state_sink.update(rows=len(bars),pending=pending,active=active,invalidated=invalidated,origin_index=origin_index)
     return facts, evaluations, daily_events
@@ -570,7 +601,7 @@ def _frame_digest(frame: pd.DataFrame, columns) -> str:
 
 
 def _wyckoff_config(config, market_dates):
-    settings = copy.deepcopy((config or {}).get("wyckoff") or {})
+    settings = copy_json((config or {}).get("wyckoff") or {})
     if market_dates is not None:
         settings["market_dates"] = list(market_dates)
     return settings
@@ -623,6 +654,27 @@ def can_reuse_native_wyckoff(prepared: PreparedNativeWyckoff, config: dict | Non
         (config or {}).get("wyckoff"))["schema_hash"]
 
 
+def native_contract(config: dict | None = None) -> dict:
+    """Contract semantics and hashes for a native build, without running it.
+
+    Shared pack-cache identities must key on exactly what build_native_evidence
+    computes for the same config, so both call sites use this one helper.
+    """
+    settings = _settings(config)
+    semantics = {**copy_json(NATIVE_SEMANTICS), "config": settings}
+    czsc_settings = strategy_config((config or {}).get("czsc_strategy") or (config or {}).get("strategy"))
+    semantics["structure"]["engine"] = {key: czsc_settings[key] for key in ("min_bi_len", "max_bi_num", "higher_period_closure")}
+    semantics["event_w"]["event_input_schema_hash"] = get_wyckoff_profile((config or {}).get("wyckoff"))["schema_hash"]
+    ict_settings = ict_config(config)
+    semantics["event_ict"]["config"] = ict_settings
+    schema_hash = stable_hash(semantics)
+    return {"semantics": semantics, "schema_hash": schema_hash, "settings": settings,
+            "czsc_settings": czsc_settings, "ict_settings": ict_settings,
+            "config_hash": stable_hash({"native_schema_hash": schema_hash,
+                                        "native": settings, "czsc": semantics["structure"]["engine"],
+                                        "wyckoff_schema_hash": semantics["event_w"]["event_input_schema_hash"]})}
+
+
 def build_native_evidence(frame: pd.DataFrame, config: dict | None = None, *,
                              market_dates: list[str] | None = None,
                              prepared_wyckoff: PreparedNativeWyckoff | None = None,
@@ -642,31 +694,32 @@ def build_native_evidence(frame: pd.DataFrame, config: dict | None = None, *,
     quality metadata and generated output identity checks all succeed.
     """
     _check_cancel(cancel_check)
-    settings = _settings(config)
-    semantics = {**copy.deepcopy(NATIVE_SEMANTICS), "config": settings}
-    czsc_settings = strategy_config((config or {}).get("czsc_strategy") or (config or {}).get("strategy"))
-    semantics["structure"]["engine"] = {key: czsc_settings[key] for key in ("min_bi_len", "max_bi_num", "higher_period_closure")}
-    semantics["event_w"]["event_input_schema_hash"] = get_wyckoff_profile((config or {}).get("wyckoff"))["schema_hash"]
-    schema_hash = stable_hash(semantics)
-    config_hash = stable_hash({"native_schema_hash": schema_hash,
-                               "native": settings, "czsc": semantics["structure"]["engine"],
-                               "wyckoff_schema_hash": semantics["event_w"]["event_input_schema_hash"]})
+    contract = native_contract(config)
+    semantics = contract["semantics"]
+    schema_hash = contract["schema_hash"]
+    config_hash = contract["config_hash"]
+    settings = contract["settings"]
+    czsc_settings = contract["czsc_settings"]
+    ict_settings = contract["ict_settings"]
     if frame.empty:
         empty = frame.copy()
         for key in ("native_structure_buy_support", "native_structure_sell_support", "native_structure_support_low",
                     "native_structure_resistance_high", "native_w_demand_score", "native_w_supply_score",
                     "native_w_event_demand_support", "native_w_event_supply_support",
+                    "native_ict_buy_support", "native_ict_sell_support", "native_ict_support_low",
+                    "native_ict_resistance_high",
                     "native_auxiliary_expected_sessions", "native_auxiliary_observed_sessions"):
             empty[key] = pd.Series(index=frame.index, dtype=float)
-        for key in ("native_structure_input_eligible", "native_w_input_eligible", "native_auxiliary_input_eligible", "native_auxiliary_calendar_complete"):
+        for key in ("native_structure_input_eligible", "native_w_input_eligible", "native_ict_input_eligible",
+                    "native_auxiliary_input_eligible", "native_auxiliary_calendar_complete"):
             empty[key] = pd.Series(index=frame.index, dtype=bool)
-        for key in ("native_structure_current_valid_zone", "native_structure_snapshot", "native_w_snapshot", "native_events_at_day",
-                    "native_version", "native_schema_hash"):
+        for key in ("native_structure_current_valid_zone", "native_structure_snapshot", "native_w_snapshot",
+                    "native_ict_snapshot", "native_events_at_day", "native_version", "native_schema_hash"):
             empty[key] = pd.Series(index=frame.index, dtype=object)
         empty["native_auxiliary_dependency_start"] = pd.Series(index=frame.index, dtype=object)
         empty.attrs.update(native_version=NATIVE_EVIDENCE_VERSION, native_schema_hash=schema_hash,
                            native_semantics=semantics, native_config_hash=config_hash)
-        return {"frame": empty, "events": [], "evaluations": [], "wyckoff_events": [],
+        return {"frame": empty, "events": [], "evaluations": [], "wyckoff_events": [], "ict_events": [],
                 "auxiliary_evaluations": [], "calendar_provenance": {"provided": market_dates is not None},
                 "version": NATIVE_EVIDENCE_VERSION, "config_hash": config_hash,
                 "schema_hash": schema_hash, "semantics": semantics}
@@ -677,14 +730,18 @@ def build_native_evidence(frame: pd.DataFrame, config: dict | None = None, *,
     w_config = _wyckoff_config(config, market_dates)
     prefix_rows=0
     if incremental_state:
-        if (incremental_state.get('format') not in {'native_evidence_state_v1','native_evidence_state_v2'} or
+        state_format=incremental_state.get('format')
+        if (state_format not in {'native_evidence_state_v1','native_evidence_state_v2','native_evidence_state_v3'} or
             incremental_state.get('state_sha256')!=stable_hash({k:v for k,v in incremental_state.items() if k!='state_sha256'})):
             raise ValueError('native continuation state SHA or schema mismatch')
         prefix_rows=incremental_state['structure']['rows']
         if type(prefix_rows) is not int or not 0<prefix_rows<len(bars):
             raise ValueError('native continuation requires a nonempty strict observed prefix')
         prefix=bars.iloc[:prefix_rows]
-        actual=stable_hash(_json(prefix.to_dict('records')))
+        # v3 stamps the fast column-wise prefix hash; older formats keep their
+        # original JSON-record hash so historical states stay resumable.
+        actual=_bars_prefix_hash(prefix) if state_format=='native_evidence_state_v3' \
+            else stable_hash(_json(prefix.to_dict('records')))
         prefix_dates=[d for d in (market_dates or []) if d<=_day(prefix.iloc[-1].date)]
         if (incremental_state.get('schema_hash')!=schema_hash or incremental_state.get('config_hash')!=config_hash or
             incremental_state.get('raw_prefix_hash')!=actual or incremental_state.get('calendar_prefix_hash')!=stable_hash(prefix_dates)):
@@ -723,11 +780,22 @@ def build_native_evidence(frame: pd.DataFrame, config: dict | None = None, *,
     wyckoff_state={} if capture_state else None
     wyckoff, w_eval, w_daily = _wyckoff_evidence(bars,legacy,metrics,scores,settings,(config or {}).get("wyckoff"),
         cancel_check=cancel_check,compact=compact,resume_state=w_resume,state_sink=wyckoff_state)
+    # With an ICT continuation state the causal machines resume over only the
+    # appended days; without one ICT replays the full observed prefix and the
+    # incremental prefix is sliced after generation like the Wyckoff replay path.
+    ict_resume=(incremental_state or {}).get('ict')
+    ict_state={} if capture_state else None
+    ict, ict_eval, ict_daily = ict_evidence(bars, raw_quality, metrics, settings, calendar,
+        config=ict_settings, cancel_check=cancel_check, compact=compact,
+        resume_state=ict_resume, state_sink=ict_state)
     if prefix_rows:
         frame=frame.iloc[prefix_rows:]; scores=scores.iloc[prefix_rows:]
         if not w_resume:w_eval=w_eval[prefix_rows:];w_daily=w_daily[prefix_rows:]
         wyckoff=[item for item in wyckoff if item['date']>=_day(frame.iloc[0].date)]
-    for item in ((structure_eval[-1:]+w_eval[-1:]) if compact else structure_eval + w_eval):
+        if not ict_resume:
+            ict_eval=ict_eval[prefix_rows:];ict_daily=ict_daily[prefix_rows:]
+            ict=[item for item in ict if item['date']>=_day(frame.iloc[0].date)]
+    for item in ((structure_eval[-1:]+w_eval[-1:]+ict_eval[-1:]) if compact else structure_eval + w_eval + ict_eval):
         item["evidence_schema_hash"] = schema_hash
         item["evidence_config_hash"] = config_hash
         item["snapshot_id"] = item["source_id"] + ":snapshot:native:" + stable_hash({
@@ -749,7 +817,13 @@ def build_native_evidence(frame: pd.DataFrame, config: dict | None = None, *,
     result["native_w_event_supply_support"] = [item["current_state"]["event_supply_support"] for item in w_eval]
     result["native_w_input_eligible"] = scores["eligible"]
     if not compact:result["native_w_snapshot"] = pd.Series(w_eval, index=frame.index, dtype=object)
-    if not compact:result["native_events_at_day"] = pd.Series([s + w for s, w in zip(structure_daily, w_daily)], index=frame.index, dtype=object)
+    result["native_ict_buy_support"] = [item["current_state"]["buy_score"] for item in ict_eval]
+    result["native_ict_sell_support"] = [item["current_state"]["sell_score"] for item in ict_eval]
+    result["native_ict_support_low"] = [item["current_state"]["support_floor"] for item in ict_eval]
+    result["native_ict_resistance_high"] = [item["current_state"]["resistance_ceiling"] for item in ict_eval]
+    result["native_ict_input_eligible"] = [item["input_eligible"] for item in ict_eval]
+    if not compact:result["native_ict_snapshot"] = pd.Series(ict_eval, index=frame.index, dtype=object)
+    if not compact:result["native_events_at_day"] = pd.Series([s + w + t for s, w, t in zip(structure_daily, w_daily, ict_daily)], index=frame.index, dtype=object)
     result["native_version"] = NATIVE_EVIDENCE_VERSION
     result["native_schema_hash"] = schema_hash
     result["native_auxiliary_input_eligible"] = [item["input_eligible"] for item in auxiliary]
@@ -763,21 +837,26 @@ def build_native_evidence(frame: pd.DataFrame, config: dict | None = None, *,
         result[key] = pd.to_numeric(result[key], errors="coerce").astype(float)
     result.attrs.update(native_version=NATIVE_EVIDENCE_VERSION, native_schema_hash=schema_hash,
                         native_semantics=semantics, native_config_hash=config_hash)
-    output={"frame": result, "events": sorted(structural + wyckoff, key=lambda item: (item["date"], item["source"], item["event_id"])),
-            "evaluations": [{"date": s["date"], "available_at": s["available_at"], "structure": s, "wyckoff": w}
-                            for s, w in zip(structure_eval[-1:] if compact else structure_eval, w_eval[-1:] if compact else w_eval)],
-            "wyckoff_events": copy.deepcopy(wyckoff), "version": NATIVE_EVIDENCE_VERSION,
+    output={"frame": result, "events": sorted(structural + wyckoff + ict, key=lambda item: (item["date"], item["source"], item["event_id"])),
+            "evaluations": [{"date": s["date"], "available_at": s["available_at"], "structure": s, "wyckoff": w, "ict": t}
+                            for s, w, t in zip(structure_eval[-1:] if compact else structure_eval,
+                                               w_eval[-1:] if compact else w_eval,
+                                               ict_eval[-1:] if compact else ict_eval)],
+            "wyckoff_events": copy_json(wyckoff), "ict_events": copy_json(ict),
+            "version": NATIVE_EVIDENCE_VERSION,
             "auxiliary_evaluations": auxiliary, "calendar_provenance": calendar.provenance,
             "config_hash": config_hash, "schema_hash": schema_hash, "semantics": semantics}
     _check_cancel(cancel_check)
     if capture_state:
-        output['incremental_state']={'format':'native_evidence_state_v2','structure':structure_state,
-            'wyckoff':wyckoff_state,'wyckoff_features':feature_state,
-            'schema_hash':schema_hash,'config_hash':config_hash,'raw_prefix_hash':stable_hash(_json(bars.to_dict('records'))),
+        output['incremental_state']={'format':_NATIVE_STATE_FORMAT,'structure':structure_state,
+            'wyckoff':wyckoff_state,'wyckoff_features':feature_state,'ict':ict_state,
+            'schema_hash':schema_hash,'config_hash':config_hash,'raw_prefix_hash':_bars_prefix_hash(bars),
             'calendar_prefix_hash':stable_hash([d for d in (market_dates or []) if d<=_day(bars.iloc[-1].date)])}
         output['incremental_state']['state_sha256']=stable_hash(output['incremental_state'])
         output['incremental']={'native_rows_appended':len(bars)-prefix_rows,'native_prefix_reused':prefix_rows,
             'wyckoff_mode':'state_append_with_exact_vector_metrics' if w_resume else 'single_stock_vector_replay',
             'wyckoff_rows_replayed':0 if w_resume else len(bars),'wyckoff_rows_appended':len(bars)-prefix_rows if w_resume else 0,
+            'ict_mode':'state_machine_resume' if ict_resume else 'full_prefix_replay_sliced',
+            'ict_rows_replayed':0 if ict_resume else len(bars),'ict_rows_appended':len(bars)-prefix_rows if ict_resume else 0,
             'rolling_metrics_mode':'exact_full_prefix_pandas'}
     return output

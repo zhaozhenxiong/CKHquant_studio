@@ -24,7 +24,7 @@ def build_parser():
     parser.add_argument('--raw-source-run-id')
     parser.add_argument('--source-native-run-id',help='Cold-verify an already completed source; never replay or fit')
     parser.add_argument('--resume-native-run-id')
-    parser.add_argument('--cpu-workers',type=int,default=6)
+    parser.add_argument('--cpu-workers',type=int,default=None,help='默认按本机核心数自适应（最多16，为协调进程预留2核）')
     parser.add_argument('--stock-batch-size',type=int,default=360)
     parser.add_argument('--config',type=Path)
     parser.add_argument('--sync-id')
@@ -94,6 +94,10 @@ def run_preparation(args):
     """Called only in the fresh source-root worker; useful for isolated tests."""
     from datetime import date
     date.fromisoformat(args.end)
+    if args.cpu_workers is None:
+        # Adaptive default: single-threaded workers scale with the host, keeping
+        # two cores for the coordinator and OS; worker count never changes results.
+        args.cpu_workers=min(16,max(1,(os.cpu_count() or 2)-2))
     if args.cpu_workers<1 or args.stock_batch_size<1:raise ValueError('native preparation resources must be positive')
     from my_strategy.services.czsc_trend_contracts import strategy_config
     from my_strategy.services.czsc_trend_source import (build_liquidity_universe,freeze_raw_source,

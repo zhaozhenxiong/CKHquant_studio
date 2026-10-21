@@ -60,11 +60,14 @@ def test_active_compute_rejects_execution_without_native_start(configured):
     api.light.submit.assert_not_called()
 
 
-def test_legacy_global_prepare_requires_explicit_scope_and_small_default(configured):
+def test_legacy_global_prepare_requires_explicit_scope_and_adaptive_default(configured):
     api,create,read=configured
     assert api.client.post('/api/boards/sync',json={}).status_code==409
     result=api.client.post('/api/boards/sync',json={'scope':'full'})
     assert result.status_code==202
     kind,spec=api.app.state.tasks.submit.call_args.args
-    assert kind=='board_sync' and spec['cpu_workers']==1
-    assert api.client.post('/api/boards/sync',json={'scope':'full','cpu_workers':6}).status_code==422
+    assert kind=='board_sync' and spec['cpu_workers'] is None
+    from my_strategy.web_dashboard.board_api import SyncSpec
+    assert SyncSpec(scope='full',cpu_workers=24).cpu_workers==24
+    for value in (0,25):
+        with pytest.raises(ValueError):SyncSpec(scope='full',cpu_workers=value)

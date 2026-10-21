@@ -83,13 +83,13 @@ assert(html.includes('风险参考不可用'));assert(!html.includes('风险仓�
 
 def test_reference_shell_removed_account_and_backtest_handlers_and_keeps_binding_targets():
     from my_strategy.web_dashboard.scripts.validate_czsc_workbench import validate
-    assert set(validate()['routes']) == {'analysis','scan','watchlist','training','parameters','data','simulation'}
+    assert set(validate()['routes']) == {'analysis','scan','backtest','watchlist','training','parameters','data','simulation'}
     html=(STATIC.parent/'index.html').read_text()
     js=(STATIC/'workbench.js').read_text()
-    for removed in ['view-backtest','view-holdings','send-backtest','id="trade-rows"','id="equity-chart"','id="backtest-form"','id="holdings-form"']:
+    for removed in ['view-holdings','send-backtest','id="trade-rows"','id="equity-chart"','id="backtest-form"','id="holdings-form"']:
         assert removed not in html and removed not in js
-    # The current market backtest form drafts the independent simulation account.
-    assert 'id="market-backtest-form"' in html
+    # The current market backtest form on the independent backtest page drafts the simulation account.
+    assert 'id="market-backtest-form"' in html and 'id="view-backtest"' in html
     run_js(r'''
 const assert=require('node:assert/strict'),fs=require('fs'),vm=require('vm'),p=require('path');
 const ids=new Set([...fs.readFileSync(p.join(process.argv[1],'../index.html'),'utf8').matchAll(/id="([^"]+)"/g)].map(m=>m[1]));
@@ -97,11 +97,6 @@ const nodes=new Map();const element=id=>{assert(ids.has(id),'dangling binding '+
 global.document={getElementById:element,querySelectorAll:()=>[],addEventListener(){}};global.window={addEventListener(){}};
 vm.runInThisContext(fs.readFileSync(p.join(process.argv[1],'workbench.js'),'utf8').replace('init().catch(showError);','globalThis.bindTest={bind,applyResearchContext,state};'));
 bindTest.bind();
-for(const prefix of ['analysis','scan']) {
- element(`${prefix}-mode`).value='research';element(`${prefix}-usage-mode`).value='historical';element(`${prefix}-model-policy`).value='auto';
- element(`${prefix}-model`).options=[{value:''}];element(`${prefix}-checkpoint`).options=[{value:''}];
- bindTest.state.research={models:[]};
- bindTest.applyResearchContext(prefix,{research:true,analysis_mode:'reference',model_family:'current',consensus_version:'reference_position_v1',usage_mode:'historical',model_policy:'auto',current_position_fraction:.5});
-}
+bindTest.applyResearchContext('analysis',{research:true,analysis_mode:'reference',model_family:'current',consensus_version:'reference_position_v1',usage_mode:'historical',model_policy:'auto',current_position_fraction:.5});
 assert.equal(element('analysis-position').value,'50');
 ''')

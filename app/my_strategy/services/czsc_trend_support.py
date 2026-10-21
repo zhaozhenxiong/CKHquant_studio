@@ -13,19 +13,88 @@ from my_strategy.core.run_context import stable_hash
 
 
 def _json(value: Any) -> Any:
+    # Payload leaves are overwhelmingly exact builtin scalars; one isinstance
+    # against them short-circuits what used to be a six-branch chain per leaf.
+    # Subclasses (np.str_ etc.) and containers fall through to the original
+    # checks, so output is unchanged for every input shape.
+    if isinstance(value, (str, int, bool, type(None))):
+        return value
+    if isinstance(value, float):
+        # float() normalizes np.float64 (a float subclass) to an exact float,
+        # matching the legacy branch in both type and value.
+        return float(value) if math.isfinite(value) else None
+    # Container loops inline the leaf conversions and recurse only into real
+    # containers: analysis payloads are ~90% leaves, so this removes most of
+    # the per-value calls (600k+/response) while producing identical output.
     if isinstance(value, dict):
-        return {str(k): _json(v) for k, v in value.items()}
+        result = {}
+        for key, item in value.items():
+            if isinstance(item, (str, int, bool, type(None))):
+                result[str(key)] = item
+            elif isinstance(item, float):
+                result[str(key)] = float(item) if math.isfinite(item) else None
+            elif isinstance(item, (dict, list, tuple, np.ndarray)):
+                result[str(key)] = _json(item)
+            elif isinstance(item, (np.integer, np.bool_)):
+                result[str(key)] = item.item()
+            elif isinstance(item, np.floating):
+                result[str(key)] = float(item) if math.isfinite(item) else None
+            elif isinstance(item, (pd.Timestamp, Path)):
+                result[str(key)] = str(item)
+            else:
+                result[str(key)] = item
+        return result
     if isinstance(value, (list, tuple)):
-        return [_json(v) for v in value]
+        result = []
+        append = result.append
+        for item in value:
+            if isinstance(item, (str, int, bool, type(None))):
+                append(item)
+            elif isinstance(item, float):
+                append(float(item) if math.isfinite(item) else None)
+            elif isinstance(item, (dict, list, tuple, np.ndarray)):
+                append(_json(item))
+            elif isinstance(item, (np.integer, np.bool_)):
+                append(item.item())
+            elif isinstance(item, np.floating):
+                append(float(item) if math.isfinite(item) else None)
+            elif isinstance(item, (pd.Timestamp, Path)):
+                append(str(item))
+            else:
+                append(item)
+        return result
     if isinstance(value, np.ndarray):
-        return [_json(v) for v in value.tolist()]
+        return _json(value.tolist())
     if isinstance(value, (np.integer, np.bool_)):
         return value.item()
-    if isinstance(value, (float, np.floating)):
+    if isinstance(value, np.floating):
         return float(value) if math.isfinite(value) else None
     if isinstance(value, (pd.Timestamp, Path)):
         return str(value)
     return value
+
+
+def copy_json(value: Any) -> Any:
+    """copy.deepcopy specialized for JSON-shaped structures.
+
+    Analysis/scan payloads are overwhelmingly dicts, lists and scalars, where
+    copy.deepcopy's generic dispatch dominates its cost. This recursion copies
+    containers directly and shares immutable scalars, exactly like deepcopy
+    does for those types; anything else (timestamps, numpy values, custom
+    objects) falls back to copy.deepcopy so semantics are preserved. Unlike
+    deepcopy it does not preserve aliasing between repeated references, which
+    these payload trees never rely on.
+    """
+    if isinstance(value, dict):
+        return {key: copy_json(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [copy_json(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(copy_json(item) for item in value)
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    import copy
+    return copy.deepcopy(value)
 
 
 def _save(path: Path, value: Any) -> None:

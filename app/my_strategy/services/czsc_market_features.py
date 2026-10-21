@@ -40,6 +40,7 @@ FEATURE_SCHEMA_HASH = stable_hash({"version": FEATURE_VERSION, "columns": FEATUR
                                    "native_source_sha256": engine_contract()["source_tree_sha256"], "verified_sources": sorted(VERIFIED_SOURCES)})
 _NATIVE_SIGNALS = (("bs2", "cxt_second_bs_V230320", 21), ("bs3", "cxt_third_bs_V230318", 34))
 _SIDES = {"二买": 1, "三买": 1, "二卖": -1, "三卖": -1}
+FEATURES_STATE_FORMAT = "market_features_state_v1"
 
 
 def _direction(pen: Any) -> int:
@@ -118,7 +119,43 @@ def _trailing_features(frame: pd.DataFrame) -> pd.DataFrame:
     return values.replace([np.inf, -np.inf], np.nan)
 
 
-def build_features(frame: pd.DataFrame, config: dict[str, Any] | None = None) -> pd.DataFrame:
+def _features_digest_row(input_digest, input_records, source, index):
+    """Chain one input row into the cumulative point-in-time input hash."""
+    current_input = input_records[index]
+    digest_values = {key: (None if pd.isna(current_input[key]) else str(current_input[key])) for key in ("symbol", "date", "open", "high", "low", "close", "volume", "amount")}
+    digest_values.update({"source": str(source.iloc[index]), "has_trade_price": str(current_input.get("has_trade_price", "missing"))})
+    input_digest.update((json.dumps(digest_values, ensure_ascii=False, sort_keys=True) + "\n").encode())
+
+
+def _signal_book_key(key: tuple) -> list:
+    """JSON-safe form of a (signal, pen anchor, value) bookkeeping key."""
+    short, anchor, value = key
+    return [short, list(anchor) if anchor is not None else None, value]
+
+
+def _signal_book_restore(entry: list) -> tuple:
+    short, anchor, value = entry
+    return (short, tuple(anchor) if anchor is not None else None, value)
+
+
+def _dump_features_session(session) -> dict:
+    """dump_session with full higher-frequency closed bars retained.
+
+    build_features reads len(closed["周线"]/["月线"]) as point-in-time features;
+    the evidence state keeps only the last two closed bars per frequency, which
+    is all the engine needs to advance but not enough to reproduce those
+    counts. Daily closed bars stay truncated (never read as a count here).
+    """
+    from my_strategy.services.czsc_incremental_state import bar_record, dump_session
+    value = dump_session(session)
+    value["closed"] = {freq: [bar_record(bar) for bar in (bars if freq != "日线" else bars[-2:])]
+                       for freq, bars in session.closed.items()}
+    value["sha256"] = stable_hash({key: item for key, item in value.items() if key != "sha256"})
+    return value
+
+
+def build_features(frame: pd.DataFrame, config: dict[str, Any] | None = None, *,
+                   resume_state: dict[str, Any] | None = None, capture_state: bool = False):
     """One row per supplied daily bar, including suspension and ineligible rows.
 
     ``research.quality_window_bars`` defaults to 120 (minimum 60). The entire
@@ -128,6 +165,15 @@ def build_features(frame: pd.DataFrame, config: dict[str, Any] | None = None) ->
     Native structures use zero volume only to advance a missing-volume row;
     this substitution remains ineligible and does not alter input or features.
     Missing structure/high-period features remain NaN for training imputation.
+
+    With ``resume_state`` (a state captured by an earlier ``capture_state=True``
+    call on a strict prefix of ``frame``) the CzscSession and the confirmation
+    bookkeeping are restored and only the appended rows are advanced; the
+    returned frame carries just those delta rows (``frame.index[rows:]``). The
+    replayed chained input hash proves the prefix is identical — any format,
+    schema, config or prefix mismatch raises ValueError and callers fall back
+    to a full build, so a wrong continuation is never served. With
+    ``capture_state=True`` the return value is ``(result, state)``.
     """
     settings = strategy_config(config)
     quality_window = int(settings.get("research", {}).get("quality_window_bars", 120))
@@ -164,16 +210,42 @@ def build_features(frame: pd.DataFrame, config: dict[str, Any] | None = None) ->
     native_bars = bars.copy()
     for column in ("volume", "amount"):
         native_bars[column] = native_bars[column].where(np.isfinite(native_bars[column]) & (native_bars[column] >= 0), 0.0)
-    session = CzscSession(symbol, settings, count, collect_confirmations=False, create_position=False)
-    pen_confirmations: dict[tuple, tuple[str, int]] = {}
-    zone_confirmations: dict[tuple, str] = {}
-    raw_formations: dict[tuple, str] = {}
-    signal_confirmations: dict[tuple, str] = {}
-    higher_closed_at: dict[str, str] = {}
-    higher_counts = {"周线": 0, "月线": 0}
-    input_digest = hashlib.sha256()
+    if resume_state is not None:
+        if (not isinstance(resume_state, dict) or resume_state.get("format") != FEATURES_STATE_FORMAT
+                or resume_state.get("schema_hash") != FEATURE_SCHEMA_HASH
+                or resume_state.get("config_hash") != stable_hash(settings)
+                or resume_state.get("sha256") != stable_hash({key: value for key, value in resume_state.items() if key != "sha256"})):
+            raise ValueError("特征状态格式、模式或配置不匹配")
+        start_index = int(resume_state.get("rows", 0))
+        if not 0 < start_index < count:
+            raise ValueError("特征状态需要严格追加的增量行情")
+        from my_strategy.services.czsc_incremental_state import restore_session
+        session = restore_session(resume_state["session"])
+        pen_confirmations = {tuple(key): tuple(value) for key, value in resume_state["pen_confirmations"]}
+        zone_confirmations = {tuple(key): value for key, value in resume_state["zone_confirmations"]}
+        raw_formations = {_signal_book_restore(key): value for key, value in resume_state["raw_formations"]}
+        signal_confirmations = {_signal_book_restore(key): value for key, value in resume_state["signal_confirmations"]}
+        higher_closed_at = {str(key): str(value) for key, value in resume_state["higher_closed_at"].items()}
+        higher_counts = {str(key): int(value) for key, value in resume_state["higher_counts"].items()}
+        input_digest = hashlib.sha256()
+        for prefix_index in range(start_index):
+            _features_digest_row(input_digest, input_records, source, prefix_index)
+        # The chained digest over the retained prefix proves the request frame
+        # extends exactly the observations the state was captured from.
+        if input_digest.hexdigest() != resume_state.get("input_prefix_hash"):
+            raise ValueError("特征状态前缀行情不匹配")
+    else:
+        start_index = 0
+        session = CzscSession(symbol, settings, count, collect_confirmations=False, create_position=False)
+        pen_confirmations: dict[tuple, tuple[str, int]] = {}
+        zone_confirmations: dict[tuple, str] = {}
+        raw_formations: dict[tuple, str] = {}
+        signal_confirmations: dict[tuple, str] = {}
+        higher_closed_at: dict[str, str] = {}
+        higher_counts = {"周线": 0, "月线": 0}
+        input_digest = hashlib.sha256()
     rows = []
-    for index, row in enumerate(native_bars.itertuples(index=False)):
+    for index, row in enumerate(native_bars.iloc[start_index:].itertuples(index=False), start=start_index):
         date = _day(row.date)
         available = date + "T15:00:00+08:00"
         session.advance_structure(row)
@@ -314,13 +386,10 @@ def build_features(frame: pd.DataFrame, config: dict[str, Any] | None = None) ->
                          "rule_price_volume_buy": bool(eligible and price_buy), "rule_price_volume_sell": bool(eligible and price_sell),
                          "rule_buy": bool(eligible and czsc_buy and price_buy and snapshot["weekly_direction"] == 1),
                          "rule_sell": bool(eligible and (czsc_sell or price_sell or snapshot["weekly_direction"] == -1))})
-        current_input = input_records[index]
-        digest_values = {key: (None if pd.isna(current_input[key]) else str(current_input[key])) for key in ("symbol", "date", "open", "high", "low", "close", "volume", "amount")}
-        digest_values.update({"source": str(source.iloc[index]), "has_trade_price": str(current_input.get("has_trade_price", "missing"))})
-        input_digest.update((json.dumps(digest_values, ensure_ascii=False, sort_keys=True) + "\n").encode())
+        _features_digest_row(input_digest, input_records, source, index)
         metadata["input_hash"] = input_digest.hexdigest()
         rows.append({**snapshot, **metadata})
-    result = pd.DataFrame(rows, index=frame.index)
+    result = pd.DataFrame(rows, index=frame.index[start_index:])
     numeric_columns = list(dict.fromkeys((*FEATURE_COLUMNS, *MA_TREND_COLUMNS))) + ["ma5", "ma10", "ma20", "ma60", "weekly_closed_bars", "monthly_closed_bars",
                                                 "structure_low", "structure_high", "zone_low", "zone_high"]
     for column in numeric_columns:
@@ -349,4 +418,16 @@ def build_features(frame: pd.DataFrame, config: dict[str, Any] | None = None) ->
                          "calendar_gap_check": "requires_external_verified_calendar_no_dates_inserted_or_removed",
                          "missing_quantity_policy": "preserve_row_and_features_native_zero_only_ineligible",
                          "volume_unit": frame.attrs.get("volume_unit", "shares"), "amount_unit": frame.attrs.get("amount_unit", "CNY")})
+    if capture_state:
+        state = {"format": FEATURES_STATE_FORMAT, "rows": count,
+                 "session": _dump_features_session(session),
+                 "pen_confirmations": [[list(key), list(value)] for key, value in pen_confirmations.items()],
+                 "zone_confirmations": [[list(key), value] for key, value in zone_confirmations.items()],
+                 "raw_formations": [[_signal_book_key(key), value] for key, value in raw_formations.items()],
+                 "signal_confirmations": [[_signal_book_key(key), value] for key, value in signal_confirmations.items()],
+                 "higher_closed_at": dict(higher_closed_at), "higher_counts": dict(higher_counts),
+                 "input_prefix_hash": input_digest.hexdigest(),
+                 "schema_hash": FEATURE_SCHEMA_HASH, "config_hash": stable_hash(settings)}
+        state["sha256"] = stable_hash(state)
+        return result, state
     return result

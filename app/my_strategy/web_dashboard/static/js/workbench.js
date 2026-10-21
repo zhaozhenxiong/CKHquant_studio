@@ -20,18 +20,18 @@
   });
   const methodFields = ['analysis_method','usage_mode','score_model_id','lookback','horizon','samples','seed','budget_seconds','max_predictions','device'];
   function normalizeMethod(value) { return value === 'research' ? 'legacy_reference' : value || 'structure'; }
-  function selectedMethod(prefix) { const method=normalizeMethod($(`${prefix}-mode`).value); if(!methodDefinitions[method]) throw new Error('未知分析方法，请重新选择。'); return method; }
+  // Pages are fixed to the default 结构与量价 method; other methods remain
+  // readable only through saved results (resultMethod), never selectable here.
+  function selectedMethod(prefix) { return 'structure'; }
   function resultMethod(result) { return normalizeMethod(result?.analysis_method || result?.method_context?.analysis_method || result?.request?.analysis_method || (result?.research ? 'legacy_reference' : 'structure')); }
   function methodLabel(value) { return methodDefinitions[normalizeMethod(value)]?.label || '未知方法'; }
   const methodSettings = {analysis:{},scan:{}};
-  let methodStatus=null, methodStatusSequence=0;
   let analysisTransfer=null, methodDraftDirty=false;
   function methodEvidenceResult() { return methodDraftDirty && state.analysis ? {...state.analysis,method_view:null,method_reference_points:[]} : state.analysis; }
   function prepareMethodLayers(result) {
     methodDraftDirty=false;
     const combo=Boolean(methodDefinitions[resultMethod(result)]?.prediction);
     const validMethod=result?.method_view?.valid===true && result.method_view.status==='complete';
-    if($('layer-method'))$('layer-method').checked=combo;
     if($('layer-sources'))$('layer-sources').checked=!combo || !validMethod;
   }
   function invalidateMethodPresentation() { updateChartSelection('clear');if(!methodDefinitions[resultMethod(state.analysis)]?.prediction&&!methodDefinitions[selectedMethod('analysis')]?.prediction)return;methodDraftDirty=true;analysisTransfer=null;++state.analysisSequence;++openRunSequence;globalThis.KHQuantMethodPresentation?.clearAnalysis();if(analysisLoading){analysisLoading=false;$('analysis-form').querySelector('[type=submit]').disabled=false;}if(state.analysis){renderAnalysis(false);renderEvents();} }
@@ -46,44 +46,26 @@
     return globalThis.KHQuantAnalysisMethodView?.evaluationHtml(value,compact,view) || '';
   }
   function renderMethodResult(prefix,result) {
+    if(prefix==='scan') { const resume=$('scan-resume'); if(resume) resume.hidden=!(result?.run_id && (result.status==='partial' || Number(result.coverage?.deferred)>0)); }
     const host=$(`${prefix}-method-result`); if(!host)return;
     const evaluation=result?.method_evaluation;
     if(prefix==='analysis'){globalThis.KHQuantMethodPresentation?.analysisChart(result,request,{dirty:methodDraftDirty});if(methodDraftDirty&&result){host.hidden=false;host.innerHTML='<p>参数已修改，请重新分析。旧方法方向与预测图已清空。</p>';return;}}
     host.hidden=!evaluation && !(prefix==='scan' && methodDefinitions[resultMethod(result)]?.prediction);
     host.innerHTML=evaluation ? methodEvaluationHtml(evaluation,false,result?.method_view) : result ? `<strong>${esc(methodLabel(resultMethod(result)))}</strong><p>预测与均线评分按扫描截止日分别核验；展开每行依据查看缺失与延后原因。</p>` : '';
-    if(prefix==='scan') { const resume=$('scan-resume'); if(resume) resume.hidden=!(result?.run_id && (result.status==='partial' || Number(result.coverage?.deferred)>0)); }
   }
-  function applyMethodSettings(prefix,context={}) {
-    methodSettings[prefix]=Object.fromEntries(methodFields.filter(key=>context[key]!=null).map(key=>[key,context[key]]));
-    const fields={lookback:'lookback',horizon:'horizon',samples:'samples',seed:'seed',budget_seconds:'budget',max_predictions:'max-predictions'};
-    Object.entries(fields).forEach(([key,suffix])=>{if(Object.hasOwn(context,key)&&$(`${prefix}-${suffix}`))$(`${prefix}-${suffix}`).value=context[key]==null?'':String(context[key]);});
-    const select=$(`${prefix}-score-model`); if(select && context.score_model_id) { if(![...(select.options||[])].some(option=>option.value===context.score_model_id)) select.innerHTML+=`<option value="${esc(context.score_model_id)}">已绑定均线候选 · ${esc(context.score_model_id)}</option>`; select.value=context.score_model_id; }if(select&&!context.score_model_id)select.value='';
-  }
-  async function refreshMethodModels() {
-    const sequence=++methodStatusSequence, data=await request('/api/light/status'); if(sequence!==methodStatusSequence)return;
-    methodStatus=data;
-    const models=(data.score_candidates||[]).filter(model=>(model.feature_profile || model.artifact?.feature_profile || model.identity?.feature_profile)==='ma_trend_v1');
-    ['analysis','scan'].forEach(prefix=>{
-      const select=$(`${prefix}-score-model`); if(!select)return;
-      const previous=select.value || methodSettings[prefix].score_model_id || '';
-      select.innerHTML='<option value="">自动选择兼容均线候选</option>'+models.map(model=>{const id=model.model_id||model.model_ref?.cache_key||model.cache_key;return `<option value="${esc(id)}">均线 ${(model.model_type||'MLP').toUpperCase()} · ${esc(model.end||model.training_end||model.identity?.end||'')} · ${esc(String(id).slice(0,12))}</option>`;}).join('');
-      if(previous && !models.some(model=>(model.model_id||model.model_ref?.cache_key||model.cache_key)===previous))select.innerHTML+=`<option value="${esc(previous)}">已绑定候选（执行时核验） · ${esc(previous)}</option>`;
-      select.value=previous;
-      const text=$(`${prefix}-method-state`); if(text)text.textContent=`Kronos ${data.assets?.ready?'就绪':data.assets?.status||'待核验'} · ${models.length} 个均线候选。${models.length?'按实际冻结时间与输入核验资格。':'尚无均线模型；可到预测与回测页训练候选。'}缺失项保留明确状态。`;
-    });
-  }
+  async function refreshMethodModels() { /* 方法选项已固定，无需核验预测候选。 */ }
   function scanSelection() {
     const context={...dateSpec('scan'),...researchSpec('scan')},as_of=$('scan-end').value,saved=state.scan?.method_context||{};
     const match=state.scan&&resultMethod(state.scan)===context.analysis_method&&state.scan.data_end===as_of&&(context.start||null)===(saved.start||null)&&(context.usage_mode||'historical')===(saved.usage_mode||'historical')&&['lookback','horizon','samples','seed','score_model_id','device'].every(key=>(context[key]??null)===(saved[key]??null));
     return {method:context.analysis_method,as_of,run_id:match?state.scan.run_id:null,method_context:match?saved:context};
   }
-  function chooseScanMethod(method,date) {$('scan-mode').value=method==='legacy_reference'?'research':method;$('scan-end').value=date||'';setDateMode('scan',date?'historical':'latest');updateResearchControls('scan');}
+  function chooseScanMethod(method,date) {$('scan-end').value=date||'';setDateMode('scan',date?'historical':'latest');}
   function draftAnalysis(symbol,date,context,runId) {
     invalidateMethodPresentation();applyResearchContext('analysis',context);$('analysis-symbol').value=symbol;$('analysis-end').value=date;setDateMode('analysis','historical');
     $('analysis-start').value=context.start??'';if($('analysis-start').value>date)$('analysis-start').value=date;
-    location.hash='analysis';showView('analysis');notice(`已带入保存扫描 ${runId} 的方法与参数；点击分析后才计算。`);
+    location.hash='analysis';showView('analysis');notice(`已带入保存扫描 ${runId} 的股票与日期；方法固定为结构与量价，点击分析后才计算。`);
   }
-  globalThis.KHQuantMethods={definitions:methodDefinitions,normalize:normalizeMethod,label:methodLabel,evaluationHtml:methodEvaluationHtml,analysisContext,scanSelection,chooseScanMethod,draftAnalysis,adoptScanContext(context,date){applyResearchContext('scan',context);$('scan-start').value=context.start??'';$('scan-end').value=date;setDateMode('scan','historical');}};
+  globalThis.KHQuantMethods={definitions:methodDefinitions,normalize:normalizeMethod,label:methodLabel,evaluationHtml:methodEvaluationHtml,analysisContext,scanSelection,chooseScanMethod,draftAnalysis,adoptScanContext(context,date){$('scan-start').value=context.start??'';$('scan-end').value=date;setDateMode('scan','historical');}};
   const PAGE_SIZE = 20;
   const state = {analysis:null, query:null, frequency:'日线', dates:[], replayIndex:0, scan:null, scanPage:0, tasks:[], delivered:new Set(), tracked:{}, favorites:new Set(), symbolCatalog:new Map(), analysisSequence:0, taskSequence:0, pollTimer:null, watchlist:null, personalLoaded:false, watchlistBusy:false, watchlistSequence:0,research:null,pendingResearchContexts:{},archive:false,resultCreatedAt:null};
   let chart, candles, volume;
@@ -205,7 +187,7 @@
   const selectedWatchlist = new Set();
   function parseRoute() {
     const [name,search='']=(location.hash.replace(/^#/,'') || location.pathname?.replace(/^\//,'') || 'analysis').split('?'),params=new URLSearchParams(search);
-    const view=['analysis','scan','watchlist','training','parameters','data','simulation'].includes(name)?name:'analysis';
+    const view=['analysis','scan','backtest','watchlist','training','parameters','data','simulation'].includes(name)?name:'analysis';
     return {view,tab:view==='watchlist'&&params.get('tab')==='accounts'?'accounts':'stocks',result:view==='watchlist'&&params.get('tab')==='accounts'?params.get('result'):null};
   }
   function goRoute(view,values={}) {const params=new URLSearchParams(values),hash=view+(params.size?'?'+params.toString():'');if(location.hash.replace(/^#/,'')===hash)route();else location.hash=hash;}
@@ -221,7 +203,8 @@
     }
     if(['training','parameters'].includes(selected))globalThis.KHQuantTraining?.refresh().catch(showError);
     if(selected==='data'){refreshTasks().catch(showError);refreshRuns().catch(showError);}
-    if(['analysis','scan'].includes(selected)){if(selectedMethod(selected)==='legacy_reference')refreshResearch().catch(showError);else if(methodDefinitions[selectedMethod(selected)].prediction)refreshMethodModels().catch(showError);}
+    if(selected==='analysis')refreshResearch().catch(showError);
+    if(selected==='backtest')globalThis.KHQuantMarketWorkspace?.onBacktest?.();
     if(selected==='scan')globalThis.KHQuantBoardPanel?.onRoute();else globalThis.KHQuantBoardMethods?.onRoute(false);
     globalThis.KHQuantMethodPresentation?.onRoute();globalThis.KHQuantLightResearch?.onRoute(context);globalThis.KHQuantMarketList?.onRoute();
   }
@@ -308,9 +291,6 @@
     if (!state.analysis) { clearIndicators(); $('chip-profile').hidden = true; $('chip-profile-caption').hidden = true; $('chip-profile-overlay').replaceChildren(); syncChartRange(); return; }
     renderMethodResult('analysis',state.analysis);
     const sourceOnly = state.analysis.structure_only === true, methodMode=Boolean(methodDefinitions[resultMethod(state.analysis)]?.prediction);
-    if($('method-layer-control'))$('method-layer-control').hidden=!methodMode;
-    if($('event-method-option'))$('event-method-option').hidden=!methodMode;
-    if($('chart-locate-method-s'))$('chart-locate-method-s').hidden=!methodMode;
     $('position-reference-card').hidden = sourceOnly;
     $('analysis-compute-status').hidden = sourceOnly;
     if($('layer-signals').closest?.('label')) $('layer-signals').closest('label').hidden = sourceOnly;
@@ -366,16 +346,18 @@
     const trendStrategy = Boolean(state.analysis.trend_consensus);
     const reference = referenceMode(state.analysis);
     const referenceMarkers = evidenceUI()?.referenceMarkerInputs(methodEvidenceResult(),symbol) || {events:[]};
-    const selectedEvents = referenceMarkers.events.filter((event) => event.reference_layer === 'method' ? $('layer-method').checked&&!methodDraftDirty : event.reference_layer === 'source' ? $('layer-sources').checked : $('layer-signals').checked);
+    const selectedEvents = referenceMarkers.events.filter((event) => event.reference_layer === 'method' ? !methodDraftDirty : event.reference_layer === 'source' ? $('layer-sources').checked : $('layer-signals').checked);
     const referenceMarkersBuilt = KHQuantMarkers.build({bars,dailyBars:normalizeBars(state.analysis.frequencies?.['日线']?.bars),frequency:state.frequency,
       events:selectedEvents,symbol,consensusVersion:displayedConsensus()?.version || 'reference_position_v1',start:state.query?.start || '',asOf:day(state.query?.as_of || state.analysis.as_of || state.analysis.data_end),up:c.up,down:c.down});
     markers.push(...referenceMarkersBuilt.markers);
     const wyckoff = KHQuantWyckoffMarkers.buildDetailed({events:$('layer-wyckoff').checked ? state.analysis.wyckoff_events || [] : [],bars,frequency:state.frequency,symbol,start:state.query?.start || '',asOf:day(state.query?.as_of || state.analysis.as_of || state.analysis.data_end)});
     const wyckoffMarkers = wyckoff.markers;
     markers.push(...wyckoffMarkers);
+    const ict = KHQuantIctMarkers.buildDetailed({events:$('layer-ict').checked ? state.analysis.ict_events || [] : [],bars,frequency:state.frequency,symbol,start:state.query?.start || '',asOf:day(state.query?.as_of || state.analysis.as_of || state.analysis.data_end)});
+    markers.push(...ict.markers);
 
     markerMappings = referenceMarkersBuilt.mappings;
-    markerGroups = [...(referenceMarkersBuilt.groups || []),...wyckoff.groups];
+    markerGroups = [...(referenceMarkersBuilt.groups || []),...wyckoff.groups,...ict.groups];
     
     const methodEvents=referenceMarkersBuilt.mappings.filter(event=>event.reference_layer==='method'&&event.displayed);
     const sourceEvents = referenceMarkersBuilt.mappings.filter((event) => event.reference_layer === 'source' && event.displayed), finalEvents = referenceMarkersBuilt.mappings.filter((event) => !['source','method'].includes(event.reference_layer) && event.displayed);
@@ -408,7 +390,7 @@
   function groupsAt(time) { return markerGroups.filter((group) => day(group.time || group.bar_date) === time); }
 
   function popupGroupsAt(time) {
-    const groups = groupsAt(time).filter((group) => group.visible !== false && (['wyckoff','intention','source_reference','method_reference'].includes(group.kind)));
+    const groups = groupsAt(time).filter((group) => group.visible !== false && (['wyckoff','ict','intention','source_reference','method_reference'].includes(group.kind)));
     if (groups.length || !state.analysis?.trend_consensus || !time) return groups;
     if (!state.analysis.frequencies?.[state.frequency]?.bars?.some((bar) => day(bar.time) === time)) return [];
     const key = KHQuantMarkers.periodKey(time,state.frequency);
@@ -560,7 +542,7 @@
   function renderMarkerScope() {
     const total = $('marker-total-summary'), view = $('marker-view-summary'), note = $('marker-empty-explanation');
     if (!total || !view || !note) return;
-    if (!state.analysis || analysisLoading) { total.textContent = ''; view.textContent = ''; note.textContent = ''; ['event-locate-s','chart-locate-source-s','chart-locate-target-s','chart-locate-method-s'].forEach(id => { if ($(id)) $(id).disabled = true; }); return; }
+    if (!state.analysis || analysisLoading) { total.textContent = ''; view.textContent = ''; note.textContent = ''; ['event-locate-s','chart-locate-source-s','chart-locate-target-s'].forEach(id => { if ($(id)) $(id).disabled = true; }); return; }
     const events = evidenceUI()?.referenceMarkerInputs(methodEvidenceResult()).events || [], visible = visibleMarkerMappings();
     const bars = state.analysis.frequencies?.[state.frequency]?.bars || [];
     const range = chart?.timeScale().getVisibleLogicalRange();
@@ -586,7 +568,7 @@
   }
   function eventsInEnabledLayers(events) {
     if(!methodDefinitions[resultMethod(state.analysis)]?.prediction)return events;
-    return events.filter(event=>event.reference_layer==='method' ? $('layer-method').checked&&!methodDraftDirty : event.reference_layer==='source' ? $('layer-sources').checked : $('layer-signals').checked);
+    return events.filter(event=>event.reference_layer==='method' ? !methodDraftDirty : event.reference_layer==='source' ? $('layer-sources').checked : $('layer-signals').checked);
   }
   function filteredReferenceEvents(events, layer = 'all', side = 'all') {
     return events.filter(event => (layer === 'all' || (event.reference_layer === 'method' ? 'method' : event.reference_layer === 'source' ? 'source' : 'target') === layer) && (side === 'all' || (event.action || event.side) === side));
@@ -596,7 +578,7 @@
   }
   function renderSellNavigation(events) {
     const targetLabel = state.analysis?.strategy_version === 'reference_position_v1' ? '目标' : '共识';
-    for (const [layer,id,label] of [['source','chart-locate-source-s','来源'],['target','chart-locate-target-s',targetLabel],['method','chart-locate-method-s','方法']]) {
+    for (const [layer,id,label] of [['source','chart-locate-source-s','来源'],['target','chart-locate-target-s',targetLabel]]) {
       const button = $(id), latest = latestSellEvent(events,layer);
       if (button) { button.disabled = !latest; button.textContent = `定位${label} S${latest ? ` · ${day(latest.first_available_at || latest.available_at || latest.date)}` : ' · 无记录'}`; }
     }
@@ -620,7 +602,8 @@
     if (!event) { notice('所选图层在本份结果中没有 S。'); return; }
     resetChartSelection();
     if (selected !== 'all') $('event-layer-filter').value = selected;
-    $(event.reference_layer === 'method' ? 'layer-method' : event.reference_layer === 'source' ? 'layer-sources' : 'layer-signals').checked = true;
+    const layerId = event.reference_layer === 'source' ? 'layer-sources' : event.reference_layer === 'method' ? null : 'layer-signals';
+    if (layerId) $(layerId).checked = true;
     $('event-side-filter').value = 'SELL'; renderAnalysis(false); renderEvents();
     const date = day(event.first_available_at || event.available_at || event.date);
     const mapping = markerMappings.find(item => item.displayed !== false &&
@@ -702,8 +685,8 @@
   function readableEvent(event) {
     if (referenceMode(event)) return ({BUY:'B · 买方参考',SELL:'S · 卖方参考',WAIT:'趋势／结构／量价观察'})[event.reference_action || event.action || event.side] || '趋势／结构／量价参考';
     if (event.source && event.event_type) {
-      const source = {ma:'均线ML',structure:'CZSC结构',wyckoff:'威科夫量价'}[event.source] || event.source;
-      const kind = {ma_trend_recovery:'趋势恢复',ma_trend_onset:'趋势启动',ma_trend_failure:'趋势失效',ma_independent_exit_evidence:'独立退出证据',pure_first_buy_buy:'纯结构一买',pure_first_sell_sell:'纯结构一卖',pure_second_bs_buy:'纯结构二买',pure_second_bs_sell:'纯结构二卖',pure_third_buy_buy:'纯结构三买',structure_invalidation:'已确认结构支撑失效'}[event.event_type] || event.event_type.replace(/^native_bs[123]_/, '');
+      const source = {ma:'均线ML',structure:'CZSC结构',wyckoff:'威科夫量价',ict:'ICT流动性'}[event.source] || event.source;
+      const kind = {ma_trend_recovery:'趋势恢复',ma_trend_onset:'趋势启动',ma_trend_failure:'趋势失效',ma_independent_exit_evidence:'独立退出证据',pure_first_buy_buy:'纯结构一买',pure_first_sell_sell:'纯结构一卖',pure_second_bs_buy:'纯结构二买',pure_second_bs_sell:'纯结构二卖',pure_third_buy_buy:'纯结构三买',structure_invalidation:'已确认结构支撑失效',ict_sweep:'流动性清扫',ict_setup:'严格ICT确认',ict_setup_invalidated:'ICT结构失效'}[event.event_type] || event.event_type.replace(/^native_bs[123]_/, '');
       return `${source} · ${kind}`;
     }
     if (event.position_intent) return ({BUY:'组合策略开仓意图',SELL:'组合策略退出意图',HOLD:'理论持仓继续持有',WAIT:'理论空仓等待'})[event.position_intent] || actionLabel(event.position_intent);
@@ -728,7 +711,6 @@
 
 
 
-  function trendInputSelected(prefix) { return $(`${prefix}-mode`).value === 'research' && $(`${prefix}-model-family`).value === 'current'; }
   function modelName(...records) { return !records.length || records.some(record => record?.strategy_version === 'reference_position_v1' || record?.position_reference?.schema === 'reference_position_v1') ? '参考买卖点与每股仓位' : '趋势共识完整模型包'; }
   function modelInputUnavailable(resolution, row = {}) {
     if (resolution?.status === 'input_veto' || resolution?.reason_codes?.includes('model_input_ineligible')) return true;
@@ -910,7 +892,7 @@
       let options = '<option value="auto">自动选择</option><option value="cpu">CPU</option>' + (data.devices || []).map((gpu) => `<option value="${esc(gpu.device || `cuda:${Number(gpu.index)}`)}">${gpu.type === 'mps' ? 'MPS' : `GPU ${Number(gpu.index)}`} · ${esc(gpu.name)}</option>`).join('');
       const selected = data.requested_device === 'cuda' ? data.selected_device : data.requested_device;
       if (/^(mps|cuda:\d+)$/.test(selected || '') && !(data.devices || []).some((gpu) => (gpu.device || `cuda:${gpu.index}`) === selected)) options += `<option value="${esc(selected)}">${esc(selected)}（不可用）</option>`;
-      ['analysis','scan','data'].forEach((prefix) => { $(`${prefix}-device`).innerHTML = options; if ([...$(`${prefix}-device`).options].some((option) => option.value === selected)) $(`${prefix}-device`).value = selected; $(`${prefix}-compute-status`).textContent = computeCaption(data,true); });
+      ['analysis','scan','data'].forEach((prefix) => { const device=$(`${prefix}-device`); if(device){device.innerHTML = options; if ([...device.options].some((option) => option.value === selected)) device.value = selected;} const status=$(`${prefix}-compute-status`); if(status)status.textContent = computeCaption(data,true); });
       computeLoaded = true;
     } else $(`${kind}-compute-status`).textContent = computeCaption(data,true);
     $('compute-devices').textContent = (data.devices || []).map((gpu) => gpu.type === 'mps' ? 'Apple MPS · float32 模型训练与推理' : `GPU ${gpu.index} · ${gpu.name} · ${number(gpu.total_memory_bytes / 1024 ** 3,1)} GB`).join('；') || (data.torch_available === false ? 'PyTorch 不可用；完整研究需要安装 Torch。' : '当前使用 CPU；未检测到可用 CUDA 或 MPS 设备。');
@@ -943,111 +925,27 @@
     const rows = Number(info.model_inference_rows);
     const work = rows > 0 ? `${info.cuda_work || info.actual_cuda_inference ? `本次 CUDA ${inferenceLabel}` : info.mps_work || info.actual_mps_inference ? `本次 MPS ${inferenceLabel}` : actual === 'cpu' ? `本次 CPU ${inferenceLabel}` : `本次 ${inferenceLabel}（实际设备未记录）`} · ${actual || '—'} · ${number(rows)} 行` : `本次未执行 ML 推理（0 行）：${inferenceReasonText(info,result)}；结构与量价在 CPU`;
     const experts = info.expert_inference;
-    const expertWork = experts ? ' · 专家实际行数 ' + Object.entries(experts).map(([name,value]) => `${({ma:'均线',structure:'结构',wyckoff:'量价',fusion:'三专家融合',dual_fusion:'双专家融合'})[name] || name} ${number(value.rows)}`).join(' / ') : '';
+    const expertWork = experts ? ' · 专家实际行数 ' + Object.entries(experts).map(([name,value]) => `${({ma:'均线',structure:'结构',wyckoff:'量价',ict:'ICT',fusion:'三专家融合',dual_fusion:'双专家融合'})[name] || name} ${number(value.rows)}`).join(' / ') : '';
     const timings = [['结构准备',info.preparation_wall_seconds],['推理阶段',info.inference_wall_seconds],['决策',info.decision_wall_seconds]].filter(([,value]) => value != null).map(([label,value]) => `${label} ${number(value,2)}秒`).join(' · ');
     return `${name} · ${work}${info.model_inference_batches != null ? ` · ${number(info.model_inference_batches)} 个推理批次` : ''}${info.model_loads != null ? ` · 模型加载 ${number(info.model_loads)} 次` : ''}${info.cpu_workers != null ? ` · CPU 准备并发上限 ${number(info.cpu_workers)}` : ''}${info.cache_hits != null ? ` · 特征缓存命中 ${number(info.cache_hits)}` : ''}${timings ? ` · ${timings}` : ''}${expertWork}。GPU 工作仅依据本次执行记录；${referenceMode(result) ? '结构与量价参考在 CPU。' : '结构识别与实际成交在 CPU。'}`;
   }
   function renderComputeResult(kind, info) { $(`${kind}-compute-result`).hidden = !state[kind]; $(`${kind}-compute-result`).textContent = methodDefinitions[resultMethod(state[kind])]?.prediction ? `本批预测 ${number(info?.prediction_calls_this_batch)} 次 · 累计 ${number(info?.prediction_calls_total)} 次${info?.score_model_id?` · 均线候选 ${info.score_model_id}`:''}。实际预测设备与质量见逐股证据。` : info?.research ? researchComputeCaption(info,state[kind]) : computeCaption(info); }
   function renderScanComputePlan() {
-    const method=selectedMethod('scan'), research = method==='legacy_reference', device = $('scan-device').value;
-    if(methodDefinitions[method].prediction) { $('scan-compute-plan').textContent=`结构量价在 CPU；Kronos 与均线评分按所选设备运行。每批最多 ${$('scan-max-predictions')?.value||200} 次预测、${$('scan-budget')?.value||300} 秒；未完成股票保留延后状态，可手动续批。`; return; }
-    $('scan-compute-plan').textContent = !research ? '结构识别在 CPU；CUDA 可执行批量信号运算，MPS 的结构价格比较保持 CPU float64 精度。' : `CPU 准备结构与量价特征，按所选日期匹配模型并批量推理（设备 ${device === 'auto' ? '自动选择' : device}）；缺少合格趋势模型时保持未评分。真实推理行数、批次和 GPU 工作以本次结果为准。`;
+    $('scan-compute-plan').textContent = '结构识别与量价事件在 CPU 计算；批量信号运算使用 CPU。实际设备以本次结果为准。';
   }
   function gateCaption(gate) { return gate?.passed ? '样本外门槛通过' : '影子观察：尚未证实改善'; }
-  function researchModels(prefix) {
-    const capability = {analysis:'chart',scan:'scan'}[prefix];
-    return (state.research?.models || []).filter(model => (!model.model_family || ['current','reference_position_v1'].includes(model.model_family)) && model.capabilities?.[capability] !== false && (model.archived !== true && model.status === 'completed' && (model.run_id === state.research?.active_model?.run_id || model.automatic_selection_eligible !== false)));
-  }
-  function populateResearchModels(prefix) {
-    const select = $(`${prefix}-model`), previous = select.value, models = researchModels(prefix), context = state.pendingResearchContexts[prefix];
-    const configured = state.research?.active_model?.run_id || state.research?.current_model_run_id;
-    const preferred = previous && previous !== select.dataset?.configuredDefaultModel ? previous : context?.model_run_id;
-    const explicit = Boolean(preferred), absent = explicit && !models.some(model => model.run_id === preferred) ? [preferred] : [];
-    select.innerHTML = '<option value="">自动使用当前模型</option>' + models.map(model => `<option value="${esc(model.run_id)}">${esc(model.display_name || modelName())} · ${esc(model.run_id)} · ${esc(model.predictive_gate?.passed === true ? '政策段预测基线通过' : model.run_id === state.research?.active_model?.run_id ? '当前参考版本 · 仓位资格逐折核验' : '技术完成 · 预测资格逐折核验')}</option>`).join('') + absent.map(id => `<option value="${esc(id)}">已绑定当前运行（加载时核验） · ${esc(id)}</option>`).join('');
-    select.value = explicit ? preferred : '';
-    if (select.dataset) select.dataset.configuredDefaultModel = explicit ? '' : configured || '';
-  }
-  function updateResearchControls(prefix) {
-    const method=selectedMethod(prefix), definition=methodDefinitions[method], enabled=method==='legacy_reference';
-    const options=$(`${prefix}-method-options`); if(options)options.hidden=!definition.prediction;
-    const scoreLabel=$(`${prefix}-score-model-label`); if(scoreLabel)scoreLabel.hidden=!definition.score;
-    if(prefix==='scan') { if($('research-toolbar'))$('research-toolbar').hidden=!enabled; $('scan-research-target-help').hidden=!enabled; }
-    ['model-family','usage-mode','model-policy','model','checkpoint','device'].forEach(key => { const node=$(`${prefix}-${key}`); if(node?.closest?.('label')) node.closest('label').hidden=key==='device' ? !(enabled||definition.prediction) : !enabled; });
-    if(prefix === 'analysis') {
-      if($('analysis-position').closest?.('label')) $('analysis-position').closest('label').hidden=!enabled;
-      $('position-reference-card').hidden=!enabled || state.analysis?.structure_only === true;
-      $('analysis-compute-status').hidden=!enabled;
-      if($('layer-signals').closest?.('label')) $('layer-signals').closest('label').hidden=!enabled;
-      $('chart-locate-target-s').hidden=!enabled;
-      $('event-target-option').hidden=!enabled;
-      if(!enabled && $('event-layer-filter').value === 'target') $('event-layer-filter').value='source';
-    }
-    $(`${prefix}-model-family`).value = 'current'; $(`${prefix}-model-family`).disabled = true;
-    $(`${prefix}-model-policy`).disabled = !enabled;
-    $(`${prefix}-usage-mode`).disabled = !enabled;
-    const pinned = $(`${prefix}-model-policy`).value === 'pinned', model = researchModels(prefix).find(item => item.run_id === $(`${prefix}-model`).value);
-    const checkpoints = researchCheckpoints(prefix,model), select = $(`${prefix}-checkpoint`), previous = select.value;
-    select.innerHTML = '<option value="">自动按日期匹配</option>' + checkpoints.map(item => `<option value="${esc(item.name)}">${esc(item.name)} · 最早可用 ${esc(item.available_at || '加载时核验')}</option>`).join('');
-    if (checkpoints.some(item => item.name === previous)) select.value = previous;
-    select.disabled = !enabled || !pinned || !checkpoints.length;
-    $(`${prefix}-model`).disabled = !enabled;
-    const help = $(`${prefix}-reference-help`); help.hidden = !enabled;
-    help.textContent = '联合方向模型使用趋势、结构与量价特征；来源规则另行展示。概率可用于诊断，预测门槛未通过时不增加参考仓位。';
-    renderCheckpointHelp(prefix);
-  }
-  function researchCheckpoints(prefix, model) {
-    if (model) {
-      const forward = $(`${prefix}-usage-mode`).value === 'forward';
-      return (model.checkpoints || []).filter(item => !forward || Boolean(item.forward_available_at)).map(item => ({...item,available_at:forward ? item.forward_available_at : item.historical_available_at || item.available_at}));
-    }
-    const restored = state.pendingResearchContexts[prefix];
-    return restored?.model_fold && restored.model_run_id === $(`${prefix}-model`).value
-      ? [{name:restored.model_fold,available_at:null,restored:true}] : [];
-  }
-  function selectedCheckpoint(prefix) {
-    const model = researchModels(prefix).find((item) => item.run_id === $(`${prefix}-model`).value);
-    return researchCheckpoints(prefix,model).find((item) => item.name === $(`${prefix}-checkpoint`).value);
-  }
-  function renderCheckpointHelp(prefix = 'analysis') {
-    const help = $(`${prefix}-checkpoint-help`); help.hidden = $(`${prefix}-mode`).value !== 'research';
-    if (help.hidden) { help.textContent = ''; return; }
-    const mode = $(`${prefix}-usage-mode`).value || 'historical', pinned = $(`${prefix}-model-policy`).value === 'pinned', checkpoint = selectedCheckpoint(prefix);
-    help.textContent = `${usageNames[mode]}。${mode === 'historical' ? '历史滚动重建，按各窗口拟合边界匹配；不代表当时已发布模型。' : '按实际冻结完成后的核验交易日匹配可用模型。'}${pinned ? checkpoint ? `固定检查点 ${checkpoint.name}，最早可用 ${checkpoint.available_at || '加载时核验'}。` : '请选择模型与检查点。' : ''}概率可用于诊断；预测门槛未过不增加参考仓位，缺少模型时保持未评分。`;
-  }
   function researchSpec(prefix) {
-    const method=selectedMethod(prefix), definition=methodDefinitions[method];
-    if (!definition.legacy) {
-      const context={research:false,analysis_mode:'reference',analysis_method:method,...(methodSettings[prefix].usage_mode?{usage_mode:methodSettings[prefix].usage_mode}:{})};
-      if(definition.prediction) {
-        const fields={lookback:'lookback',horizon:'horizon',samples:'samples',seed:'seed',budget_seconds:'budget',max_predictions:'max-predictions'};
-        Object.entries(fields).forEach(([key,suffix])=>{const value=Number($(`${prefix}-${suffix}`)?.value || methodSettings[prefix][key] || ({lookback:128,horizon:5,samples:8,seed:42,budget_seconds:300,max_predictions:prefix==='analysis'?1:200})[key]);if(!Number.isFinite(value)||!Number.isInteger(value)||value<(key==='seed'?0:key==='budget_seconds'?10:1)||value>({seed:2147483647,budget_seconds:1800,max_predictions:10000}[key]||10000))throw new Error('预测参数须为有效整数。');context[key]=value;});
-        context.device=$(`${prefix}-device`).value||'auto';
-        const model=$(`${prefix}-score-model`)?.value; if(definition.score && model)context.score_model_id=model;
-      }
-      return context;
+    if (prefix === 'analysis') {
+      const position = $('analysis-position').value;
+      if (position !== '' && (!Number.isFinite(Number(position)) || Number(position) < 0 || Number(position) > 100)) throw new Error('当前参考仓位须为0至100%。');
+      return {research:true,analysis_mode:'reference',analysis_method:'legacy_reference',model_family:'current',consensus_version:'reference_position_v1',usage_mode:'historical',model_policy:'auto',device:'auto',
+        ...(position !== '' ? {current_position_fraction:Number(position) / 100} : {}),
+        ...(state.research?.calendar_run_id ? {calendar_run_id:state.research.calendar_run_id} : {})};
     }
-    const usage_mode = $(`${prefix}-usage-mode`).value || 'historical';
-    if (!['historical','forward'].includes(usage_mode)) throw new Error('旧用途已退役，不恢复资格；请选择历史滚动研究或当前时点研究。');
-    const model_policy = $(`${prefix}-model-policy`).value || 'auto', model = $(`${prefix}-model`).value;
-    let checkpoint;
-    if (model_policy === 'pinned') {
-      if (!model) throw new Error('请选择当前模型包与检查点。');
-      checkpoint = selectedCheckpoint(prefix); if (!checkpoint) throw new Error('所选模型没有合格检查点，请刷新状态。');
-      const boundary = $(`${prefix}-end`).value;
-      if (boundary && checkpoint.available_at > boundary) throw new Error(`检查点 ${checkpoint.name} 在 ${checkpoint.available_at} 才可用。`);
-    }
-    if (prefix === 'analysis' && $('analysis-position').value !== '' && (!Number.isFinite(Number($('analysis-position').value)) || Number($('analysis-position').value) < 0 || Number($('analysis-position').value) > 100)) throw new Error('当前参考仓位须为0至100%。');
-    const restored = state.pendingResearchContexts[prefix];
-    return {research:true,analysis_mode:'reference',analysis_method:'legacy_reference',model_family:'current',consensus_version:'reference_position_v1',usage_mode,model_policy,...(prefix === 'analysis' && $('analysis-position').value !== '' ? {current_position_fraction:Number($('analysis-position').value) / 100} : {}),
-      ...(model ? {model_run_id:model} : {}),...(checkpoint ? {model_fold:checkpoint.name} : {}),
-      ...(restored?.model_run_id === model ? Object.fromEntries(['consensus_config'].filter(key => restored[key] != null).map(key => [key,restored[key]])) : {}),
-      ...(state.research?.calendar_run_id ? {calendar_run_id:state.research.calendar_run_id} : {}),...(prefix === 'analysis' ? {device:$('analysis-device').value || 'auto'} : {})};
+    return {research:false,analysis_mode:'reference',analysis_method:'structure'};
   }
   async function refreshResearch() {
     const data = await request('/api/training/status'); state.research = data;
-    ['analysis','scan'].forEach(prefix => { populateResearchModels(prefix); updateResearchControls(prefix); if (state.pendingResearchContexts[prefix]) { const context = state.pendingResearchContexts[prefix]; delete state.pendingResearchContexts[prefix]; applyResearchContext(prefix,context); } });
-    renderScanComputePlan();
-    $('research-status').textContent = `参考买卖点与每股仓位 · ${(data.models || []).filter(item => item.archived !== true).length} 个参考运行 · ${data.active_model?.run_id ? `当前选择 ${data.active_model.run_id}` : '尚无合格当前选择'}。${data.calendar_run_id ? '核验交易日历可用。' : '核验日历状态以训练预检为准。'}概率评分与参考仓位资格分别核验；独立前瞻资格 ${data.certification?.status === 'qualified' ? '已认证，仍按信号时点核验' : '尚未取得'}。`;
     renderTasks(); return data;
   }
 
@@ -1090,9 +988,52 @@
     return readableEvent(row);
   }
   function scanReasonText(row) { if(row.method_view?.reason_codes?.length)return row.method_view.reason_codes.map(methodReason).join('；');return row.method_evaluation ? (row.method_evaluation.missing_reasons||[]).map(methodReason).join('；')||'结构、预测与评分见下方依据' : readableReason(row); }
+  const boardLinkState = { key: null, sequence: 0 };
+  function boardLinkIdentity(result) {
+    const method = resultMethod(result), asOf = result?.data_end || result?.as_of || result?.data_range?.end;
+    return result?.run_id && methodDefinitions[method]?.prediction && asOf ? { run_id: result.run_id, method, as_of: asOf } : null;
+  }
+  async function renderBoardLink(result) {
+    const host = $('scan-board-link'); if (!host) return;
+    const identity = boardLinkIdentity(result), key = identity ? JSON.stringify(identity) : null;
+    if (key === boardLinkState.key) return;
+    boardLinkState.key = key;
+    if (!identity) { host.hidden = true; host.replaceChildren(); return; }
+    const sequence = ++boardLinkState.sequence;
+    try {
+      const value = await request(`/api/boards/method-scans/${encodeURIComponent(identity.run_id)}?${new URLSearchParams({ method: identity.method, as_of: identity.as_of })}`);
+      if (sequence !== boardLinkState.sequence || boardLinkState.key !== key) return;
+      const fraction = (row) => { const c = row.counts || row; return Number.isFinite(c.buy) && c.complete > 0 ? c.buy / c.complete : null; };
+      const boards = value.boards || [];
+      if (!boards.length) { host.hidden = true; host.replaceChildren(); return; }
+      const eligible = boards.filter((row) => row.ranking_eligible === true).sort((a, b) => (fraction(b) ?? -1) - (fraction(a) ?? -1));
+      const tops = eligible.slice(0, 5).map((row) => `${row.name || row.board_id} ${Math.round(fraction(row) * 100)}%`);
+      const text = document.createElement('span');
+      text.textContent = `板块联动 · 覆盖资格通过 ${number(eligible.length)} 个板块${tops.length ? ` · BUY 占比最高：${tops.join('、')}` : ''}（成员横截面统计，非板块预测；重叠板块不可相加）`;
+      const jump = document.createElement('button');
+      jump.type = 'button'; jump.className = 'link-button'; jump.textContent = '查看板块分布 →';
+      jump.addEventListener('click', () => $('scan-board-tab')?.click());
+      host.replaceChildren(text, jump); host.hidden = false;
+    } catch (error) {
+      if (sequence === boardLinkState.sequence) { host.hidden = true; host.replaceChildren(); }
+    }
+  }
+  let boardFreshnessBusy = false;
+  async function refreshBoardFreshness() {
+    const host = $('scan-board-freshness'); if (!host || boardFreshnessBusy) return;
+    boardFreshnessBusy = true;
+    try {
+      const value = await request('/api/boards/status?compact=true');
+      const fluent = value?.fluent || {}, full = fluent.full, day = fluent.price_date || full?.price_date;
+      if (!day) { host.textContent = ''; return; }
+      const stale = fluent.needs_rebuild ? ' · 板块发布落后于最新行情；更新数据后每日同步会自动补齐结构特征并发布板块' : '';
+      host.textContent = `板块特征已发布至 ${day}${full?.full_published ? ` · 原生结构摘要 ${number(full.stock_count)} 股` : ' · 原生结构摘要未发布'}${stale}`;
+    } catch (error) { /* 状态行静默降级，不影响扫描 */ }
+    finally { boardFreshnessBusy = false; }
+  }
   function renderScan() {
+    renderBoardLink(state.scan).catch(() => {});
     renderMethodResult('scan',state.scan);
-    const methodSummary=$('scan-method-summary');if(methodSummary){methodSummary.hidden=!methodDefinitions[resultMethod(state.scan)]?.prediction;methodSummary.innerHTML=globalThis.KHQuantMethodPresentation?.summaryHtml(state.scan?.population_summary)||'';}
     globalThis.KHMarketHistory?.render($('scan-market-history'),state.scan?.market_history,{runId:state.scan?.run_id,request,onAnalyze:({symbol,date}) => analyzeSymbol(symbol,date,state.scan).catch(showError)});
     const query = $('scan-search').value.trim().toLowerCase(), filter = $('scan-filter').value;
     const reference = referenceMode(state.scan);
@@ -1194,7 +1135,7 @@
   async function watchlistTask() {
     await refreshWatchlist(); const list = (state.watchlist?.items || []).map((item) => item.symbol);
     if (!list.length) { notice('请先添加关注股票'); return; }
-    $('scan-symbols').value = list.join(', '); location.hash = 'scan'; route();
+    location.hash = 'scan'; route();
     await submitTask('scan',{symbols:list,...dateSpec('scan'),...researchSpec('scan')});
   }
 
@@ -1228,7 +1169,7 @@
   }
   function showResult(kind,result,navigate = false) {
     if (kind.startsWith('board_')) { globalThis.KHQuantBoardPanel?.showResult(result); if (navigate) location.hash = 'scan'; return; }
-    if (kind === 'scan') { if(navigate)globalThis.KHQuantBoardPanel?.showStock?.(); state.scan = result; state.scanPage = 0; ++scanPageSequence; if(result?.analysis_method){applyResearchContext('scan',resultResearchContext(result));$('scan-start').value=result.method_context?.start??result.request?.start??result.data_range?.start??'';}if(result?.data_end){$('scan-end').value=result.data_end;setDateMode('scan','historical');} if(result?.run_id&&methodDefinitions[resultMethod(result)]?.prediction&&globalThis.KHQuantMethodPresentation)loadScanPage().catch(showError);else if(result?.scan_view?.paged && ($('scan-search').value.trim() || $('scan-filter').value!=='all'))loadScanPage().catch(showError);else renderScan(); }
+    if (kind === 'scan') { if(navigate)globalThis.KHQuantBoardPanel?.showStock?.(); state.scan = result; state.scanPage = 0; ++scanPageSequence; refreshBoardFreshness().catch(()=>{}); if(result?.analysis_method){applyResearchContext('scan',resultResearchContext(result));$('scan-start').value=result.method_context?.start??result.request?.start??result.data_range?.start??'';}if(result?.data_end){$('scan-end').value=result.data_end;setDateMode('scan','historical');} if(result?.run_id&&methodDefinitions[resultMethod(result)]?.prediction&&globalThis.KHQuantMethodPresentation)loadScanPage().catch(showError);else if(result?.scan_view?.paged && ($('scan-search').value.trim() || $('scan-filter').value!=='all'))loadScanPage().catch(showError);else renderScan(); }
     else if (kind !== 'update') { globalThis.KHQuantTraining?.showResult(result); if (navigate) location.hash = 'training'; return; }
     if (navigate) location.hash = kind === 'update' ? 'data' : kind;
   }
@@ -1269,7 +1210,7 @@
   async function submitTask(kind,spec) {
     if (!['scan','update'].includes(kind)) throw new Error('该任务入口已退役，请使用模型训练页。');
     const button = $(kind === 'update' ? 'update-data' : `start-${kind}`); button.disabled = true;
-    try { if (kind !== 'update' && computeLoaded) spec = {...spec,device:$(`${kind}-device`).value}; const task = await request('/api/tasks',{method:'POST',body:JSON.stringify({kind,spec})}); state.tracked[kind] = task.job_id;
+    try { const task = await request('/api/tasks',{method:'POST',body:JSON.stringify({kind,spec})}); state.tracked[kind] = task.job_id;
       if (kind === 'scan') { state.scan = null; state.scanPage = 0; renderScan(); $('scan-coverage').textContent = '等待本次扫描结果'; $('scan-failures').hidden = true; }
       notice(`${kindNames[kind]}任务已提交`); await refreshTasks(true);
     } catch (error) { showError(error); button.disabled = false; }
@@ -1327,22 +1268,8 @@
   }
   function applyResearchContext(prefix, context) {
     validateResearchContext(context);
-    if(context.analysis_method && normalizeMethod(context.analysis_method)!=='legacy_reference') { $(`${prefix}-mode`).value=normalizeMethod(context.analysis_method); applyMethodSettings(prefix,context); if(Object.hasOwn(context,'device'))$(`${prefix}-device`).value=context.device||'auto'; delete state.pendingResearchContexts[prefix]; updateResearchControls(prefix); return; }
+    // 方法与模型固定为当前默认；恢复保存结果只带日期与参考仓位，不再恢复模型绑定。
     if (prefix === 'analysis') $('analysis-position').value = context.current_position_fraction == null ? '' : String(context.current_position_fraction * 100);
-    if (context.model_run_id) state.pendingResearchContexts[prefix] = context;
-    else delete state.pendingResearchContexts[prefix];
-    $(`${prefix}-model`).value = '';
-    $(`${prefix}-mode`).value = context.research === false ? 'structure' : 'research';
-    $(`${prefix}-model-family`).value = 'current';
-    populateResearchModels(prefix);
-    $(`${prefix}-usage-mode`).value = context.usage_mode || 'historical'; $(`${prefix}-model-policy`).value = context.model_policy || 'auto';
-    if (context.model_run_id) $(`${prefix}-model`).value = context.model_run_id;
-    if (context.device) $(`${prefix}-device`).value = context.device;
-    updateResearchControls(prefix);
-    // Restored checkpoints must be selected after the model's options exist.
-    if (trendInputSelected(prefix) && $(`${prefix}-model-policy`).value !== 'pinned') $(`${prefix}-checkpoint`).value = '';
-    else if (context.model_fold || $(`${prefix}-model-policy`).value === 'pinned') $(`${prefix}-checkpoint`).value = context.model_fold || '';
-    renderCheckpointHelp(prefix);
   }
   function runResultUrl(id, kind = '') {
     return `/api/runs/${encodeURIComponent(id)}${kind === 'scan' ? `?view=scan&page=1&page_size=${PAGE_SIZE}` : ''}`;
@@ -1403,8 +1330,8 @@
   async function analyzeSymbol(symbol,end,source = null) {
     $('analysis-symbol').value = symbol;
     location.hash = 'analysis';
-    const context = source ? archivedResult(source) ? currentReanalysisQuery({...source,symbol,data_end:end || source.data_end}) : resultResearchContext(source) : researchSpec('analysis');
-    if (source) { applyResearchContext('analysis',context); if (source.request?.start) $('analysis-start').value = source.request.start; }
+    const context = researchSpec('analysis');
+    if (source?.request?.start) $('analysis-start').value = source.request.start;
     if (end) {
       setDateMode('analysis','historical'); $('analysis-end').value = end;
       if ($('analysis-start').value > end) {
@@ -1428,33 +1355,21 @@
     $('chart-evidence-reset').addEventListener('click',() => updateChartSelection('clear'));
     $('theme-toggle').addEventListener('click',() => setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'));
     $('page-error').querySelector('button').addEventListener('click',() => { $('page-error').hidden = true; });
-    ['symbol','start','end','mode','score-model','lookback','horizon','samples','seed','device','usage-mode'].forEach(name=>$(`analysis-${name}`)?.addEventListener('change',invalidateMethodPresentation));
+    ['symbol','start','end','position'].forEach(name=>$(`analysis-${name}`)?.addEventListener('change',invalidateMethodPresentation));
     $('analysis-symbol').addEventListener('input',invalidateMethodPresentation);
     $('analysis-symbol').addEventListener('input',() => { updateChartSelection('clear'); clearTimeout(searchTimer); searchTimer = setTimeout(() => searchSymbols($('analysis-symbol').value).catch(showError),250); });
     $('analysis-form').addEventListener('submit',async (event) => { event.preventDefault(); try { if (dateModes.analysis === 'latest') await refreshLatestDates(); await analyze({symbol:getSymbol($('analysis-symbol').value),...dateSpec('analysis'),...researchSpec('analysis')}); } catch (error) { showError(error); } });
     document.querySelectorAll('[data-frequency]').forEach((button) => button.addEventListener('click',() => { resetChartSelection(); state.frequency = button.dataset.frequency; document.querySelectorAll('[data-frequency]').forEach((item) => item.setAttribute('aria-pressed',String(item === button))); renderAnalysis(); }));
-    ['ma','boll','chips','fractals','pens','zones','divergences','signals','sources','method','wyckoff','volume'].forEach((name) => $(`layer-${name}`).addEventListener('change',() => { resetChartSelection(); renderAnalysis(false); renderEvents(); }));
+    ['ma','boll','chips','fractals','pens','zones','divergences','signals','sources','wyckoff','ict','volume'].forEach((name) => $(`layer-${name}`).addEventListener('change',() => { resetChartSelection(); renderAnalysis(false); renderEvents(); }));
     ['event-layer-filter','event-side-filter'].forEach(id => $(id)?.addEventListener('change',() => { renderEvents(); renderMarkerScope(); }));
     $('event-locate-s')?.addEventListener('click',() => locateLatestSell());
     $('chart-locate-source-s')?.addEventListener('click',() => locateLatestSell('source'));
-    $('chart-locate-method-s')?.addEventListener('click',() => locateLatestSell('method'));
     $('chart-locate-target-s')?.addEventListener('click',() => locateLatestSell('target'));
     $('analysis-current-recompute')?.addEventListener('click',() => reanalyzeCurrentResult().catch(showError));
-    ['start','end','mode','model-family','usage-mode','model-policy','model','checkpoint','device','position'].forEach((name) => $(`analysis-${name}`).addEventListener('change',() => updateChartSelection('clear')));
-    $('scan-form').addEventListener('submit',(event) => { event.preventDefault(); try { submitTask('scan',{symbols:symbols($('scan-symbols').value),...dateSpec('scan'),...researchSpec('scan')}); } catch(error) { showError(error); } });
-    ['analysis','scan'].forEach((prefix) => {
-      ['mode','model-family','usage-mode','model-policy','model'].forEach((name) => $(`${prefix}-${name}`).addEventListener('change',() => {
-        if (name === 'model-family' || name === 'model' && $(`${prefix}-model`).value !== state.pendingResearchContexts[prefix]?.model_run_id) delete state.pendingResearchContexts[prefix];
-        if (name === 'model-family') populateResearchModels(prefix);
-        if (name === 'mode') { if(selectedMethod(prefix)==='legacy_reference')refreshResearch().catch(showError); else if(methodDefinitions[selectedMethod(prefix)].prediction)refreshMethodModels().catch(showError); }
-        updateResearchControls(prefix);
-        if (prefix === 'scan') renderScanComputePlan();
-      }));
-      $(`${prefix}-checkpoint`).addEventListener('change',() => renderCheckpointHelp(prefix));
-      $(`${prefix}-end`).addEventListener('change',() => renderCheckpointHelp(prefix));
-    });
+    ['start','end','position'].forEach((name) => $(`analysis-${name}`).addEventListener('change',() => updateChartSelection('clear')));
+    $('scan-form').addEventListener('submit',(event) => { event.preventDefault(); try { const link=$('scan-link-boards'); submitTask('scan',{...dateSpec('scan'),...researchSpec('scan'),...(!link||link.checked?{}:{link_boards:false})}); } catch(error) { showError(error); } });
+    $('scan-stock-tab')?.addEventListener('click',() => refreshBoardFreshness().catch(() => {}));
     $('scan-resume')?.addEventListener('click',()=>{if(!state.scan?.run_id)return; const source=state.scan; submitTask('scan',{...(source.request||{}),...resultResearchContext(source),symbols:source.request?.symbols||source.symbols||[],start:source.request?.start||source.data_range?.start,end:source.request?.end||source.data_range?.requested_end||source.data_end,resume_scan_id:source.run_id});});
-    $('refresh-research').addEventListener('click',() => refreshResearch().catch(showError));
     ['scan-search','scan-filter'].forEach((id) => $(id).addEventListener(id === 'scan-search' ? 'input' : 'change',async () => {
       state.scanPage = 0; if(state.scan?.scan_view?.paged){await loadScanPage().catch(showError);return;} renderScan();
       const query = $('scan-search').value.trim();
@@ -1467,7 +1382,7 @@
     $('refresh-data').addEventListener('click',() => refreshData().catch(showError)); $('refresh-tasks').addEventListener('click',() => refreshTasks(true).catch(showError)); $('refresh-runs').addEventListener('click',() => refreshRuns(true).catch(showError));
     $('run-page-prev').addEventListener('click',() => { runPage--; renderRuns(); });
     $('run-page-next').addEventListener('click',() => { runPage++; renderRuns(); });
-    ['analysis','scan','data'].forEach((kind) => $(`${kind}-device`).addEventListener('change',() => { if (kind === 'scan') renderScanComputePlan(); refreshCompute(kind,$(`${kind}-device`).value).catch(showError); }));
+    ['data'].forEach((kind) => $(`${kind}-device`).addEventListener('change',() => { refreshCompute(kind,$(`${kind}-device`).value).catch(showError); }));
     $('refresh-compute').addEventListener('click',() => refreshCompute('data',$('data-device').value).catch(showError));
     $('update-form').addEventListener('submit',(event) => { event.preventDefault(); const end = $('update-end').value; submitTask('update',{symbols:symbols($('update-symbols').value),...(end ? {end} : {})}); });
     ['watchlist-symbol'].forEach((id) => $(id).addEventListener('input',() => { clearTimeout(searchTimer); searchTimer = setTimeout(() => searchSymbols($(id).value).catch(showError),250); }));
@@ -1502,9 +1417,9 @@
   }
   async function init() {
     const theme = localStorage.getItem('khquant_czsc_theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'); setTheme(theme);
-    bind(); ['analysis','scan'].forEach(prefix=>{const select=$(`${prefix}-mode`);select.innerHTML=Object.entries(methodDefinitions).map(([key,value])=>`<option value="${key==='legacy_reference'?'research':key}" ${key==='structure'?'selected':''}>${esc(value.label)}</option>`).join('');updateResearchControls(prefix);}); route();
+    bind(); route();
     refreshLatestDates().catch(showError);
-    const results = await Promise.allSettled([refreshData(),searchSymbols(),refreshTasks(),ensurePersonal(),refreshCompute(),...(['#training','#parameters','#scan'].includes(location.hash)?[refreshResearch()]:[])]);
+    const results = await Promise.allSettled([refreshData(),searchSymbols(),refreshTasks(),ensurePersonal(),refreshCompute(),...(['#training','#parameters','#analysis','#scan'].includes(location.hash)?[refreshResearch()]:[])]);
     results.forEach((result) => { if (result.status === 'rejected') showError(result.reason); });
     if (results[0].status === 'rejected') { $('connection-state').textContent = '数据检查失败'; $('connection-state').className = 'status-dot failed'; $('data-detail').textContent = '数据状态请求失败，请检查服务后刷新。'; }
     if (results[1].status === 'fulfilled' && results[1].value.length && !$('analysis-symbol').value) { $('analysis-symbol').value = results[1].value[0].symbol; refreshLatestDates().catch(showError); }

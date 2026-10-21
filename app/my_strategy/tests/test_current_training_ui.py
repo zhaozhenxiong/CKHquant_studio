@@ -110,15 +110,14 @@ def test_current_shell_has_one_model_and_separate_training_defaults_views():
     html = (STATIC / "index.html").read_text(encoding="utf-8")
     shell = Shell()
     shell.feed(html)
-    assert set(shell.routes) == {"analysis", "scan", "watchlist", "simulation", "data"}
+    assert set(shell.routes) == {"analysis", "scan", "backtest", "watchlist", "simulation", "data"}
     assert 'id="view-training"' in html and 'id="view-parameters"' in html
     for prefix in ("analysis", "scan"):
-        assert shell.options[f"{prefix}-model-family"] == ["current"]
+        assert f"{prefix}-model-family" not in shell.options
+        assert f"{prefix}-usage-mode" not in shell.options
         assert f"{prefix}-entry-policy" not in shell.options
-        assert "production" not in shell.options[f"{prefix}-usage-mode"]
-    assert shell.options["analysis-usage-mode"] == ["historical", "forward"]
-    assert shell.options["scan-usage-mode"] == ["historical", "forward"]
-    assert 'id="view-holdings"' not in html and 'id="view-backtest"' not in html
+        assert f"{prefix}-mode" not in shell.options
+    assert 'id="view-holdings"' not in html and 'id="view-backtest"' in html
     assert 'id="analysis-position"' in html and 'id="position-reference-card"' in html
 
 

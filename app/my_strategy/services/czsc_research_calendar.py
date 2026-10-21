@@ -31,6 +31,24 @@ def _file_hash(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+INFRASTRUCTURE_MARKER = "infrastructure.json"
+
+
+def is_infrastructure_run(run_dir):
+    """Protected runtime dependency under artifacts/runs/ — never a deletable record.
+
+    Run-record cleanup must skip directories carrying an infrastructure.json
+    marker with ``infrastructure: true`` (verified calendars and similar
+    bootstrap artifacts). Rebuild lost calendars with
+    scripts/rebuild_verified_calendar.py.
+    """
+    try:
+        marker = json.loads((Path(run_dir) / INFRASTRUCTURE_MARKER).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return marker.get("infrastructure") is True
+
+
 def load_verified_calendar(calendar_run_id, *, runs_root=None, require_sources=False, _seen=None):
     root = Path(runs_root or ARTIFACT_RUNS_ROOT).resolve()
     if not isinstance(calendar_run_id, str) or Path(calendar_run_id).name != calendar_run_id or calendar_run_id in {"", ".", ".."}:
@@ -40,7 +58,14 @@ def load_verified_calendar(calendar_run_id, *, runs_root=None, require_sources=F
         raise ValueError("verified calendar parent cycle")
     seen.add(calendar_run_id)
     path = root / calendar_run_id / "reports" / "calendar.json"
-    value = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise FileNotFoundError(
+            f"已验证交易日历缺失：{path}。该目录是受保护的运行时基础设施（不是可删除的运行记录）；"
+            "请运行 scripts/rebuild_verified_calendar.py 从独立来源重建，"
+            "并在运行记录清理中保留 calendar_bootstrap_* 目录。") from None
+    value = json.loads(text)
     dates = value.get("dates")
     if (value.get("verified") is not True or not isinstance(value.get("source"), str)
             or not value["source"].strip() or not _valid_sessions(dates)):

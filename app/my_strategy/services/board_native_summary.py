@@ -34,15 +34,15 @@ from my_strategy.services.czsc_native_cache import (_RAW_KEYS, _LIQUIDITY_KEYS, 
 
 NATIVE_CODE_FILES = tuple('services/' + name for name in (
     'czsc_trend_source.py', 'czsc_native_cache.py', 'czsc_market_features.py', 'czsc_market_profiles.py',
-    'czsc_price_volume_features.py', 'czsc_price_volume_events.py', 'czsc_native_evidence.py',
+    'czsc_price_volume_features.py', 'czsc_price_volume_events.py', 'czsc_ict_events.py', 'czsc_native_evidence.py',
     'czsc_analysis.py', 'czsc_trend_support.py', 'czsc_liquidity.py')) + (
     'adapters/czsc_adapter.py', 'configs/czsc_strategy.json')
-SUMMARY_SCHEMA = dict(version='member_native_summary_v2', calculation_scope=CALCULATION_SCOPE, sources=['structure', 'wyckoff'],
+SUMMARY_SCHEMA = dict(version='member_native_summary_v2', calculation_scope=CALCULATION_SCOPE, sources=['structure', 'wyckoff', 'ict'],
     basis='verified_member_native_target_close', missing='null_not_zero', training_eligible=False,
     aggregation='equal_weight_eligible_current_members;each_source_separate;SH_SZ_A_projection_denominator')
 SUMMARY_SCHEMA_HASH = stable_hash(SUMMARY_SCHEMA)
 _ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,179}')
-_SOURCES = ('structure', 'wyckoff')
+_SOURCES = ('structure', 'wyckoff', 'ict')
 _ZONE = ZoneInfo('Asia/Shanghai')
 
 
@@ -347,7 +347,8 @@ def _read_cache_entry(connection, identity):
     for name in ('evaluations', 'auxiliary_evaluations'):
         if not isinstance(pack[name], list) or [item.get('date') for item in pack[name]] != dates:
             raise ValueError('native cached complete evaluation causal rows drift')
-    if not isinstance(pack['events'], list) or not isinstance(pack['wyckoff_events'], list):
+    if (not isinstance(pack['events'], list) or not isinstance(pack['wyckoff_events'], list)
+            or not isinstance(pack['ict_events'], list)):
         raise ValueError('native cached events schema drift')
     observed = dict(rows=len(frame), feature_columns=list(frame), parquet_schema=str(parquet.schema_arrow),
         native_version=pack['version'], native_config_hash=pack['config_hash'], native_schema_hash=pack['schema_hash'],
@@ -395,7 +396,7 @@ def _evaluation(value, symbol, source, day):
 def _unavailable(symbol, day, reason):
     value = dict(symbol=symbol, price_date=day, mode='current_reference', training_eligible=False,
         status='unavailable', reason_codes=[reason], schema_hash=SUMMARY_SCHEMA_HASH,
-        native_cache_key=None, features_sha256=None, native_sha256=None, structure=None, wyckoff=None)
+        native_cache_key=None, features_sha256=None, native_sha256=None, structure=None, wyckoff=None, ict=None)
     value['row_hash'] = stable_hash(value)
     return value
 
@@ -461,6 +462,7 @@ def collect_native_summaries(*, price_date, symbols=None, cache_db_path=None, so
                         native_schema_hash=metadata['native_schema_hash'], native_config_hash=metadata['native_config_hash'],
                         structure=_evaluation(evaluation['structure'], symbol, 'structure', price_date),
                         wyckoff=_evaluation(evaluation['wyckoff'], symbol, 'wyckoff', price_date),
+                        ict=_evaluation(evaluation['ict'], symbol, 'ict', price_date),
                         events_at_day=[_fact(item, symbol, item['source'], _close(price_date)) for item in pack['events'] if item['date'] == price_date])
                     value['row_hash'] = stable_hash(value); summaries[symbol] = value
                     refs.append(dict(entity_type='stock', entity_id=symbol, ref_type='native', native_cache_key=key,
@@ -524,7 +526,7 @@ def aggregate_board_native(snapshot, native_result, *, min_members=5, min_covera
         reasons=Counter(code for symbol in members for code in (rows.get(symbol,{}).get(source) or {}).get('reason_codes',[]))
         result[source+'_reason_counts']=dict(reasons)
         if not qualified: result['reason_codes'].append(source+'_eligible_coverage_below_minimum')
-    result['status']='available' if result['structure_available'] and result['wyckoff_available'] else 'partial' if result['structure_available'] or result['wyckoff_available'] else 'unavailable'
+    result['status']='available' if result['structure_available'] and result['wyckoff_available'] and result['ict_available'] else 'partial' if result['structure_available'] or result['wyckoff_available'] or result['ict_available'] else 'unavailable'
     result['row_hash']=stable_hash(result)
     return result
 

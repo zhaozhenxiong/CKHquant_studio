@@ -7,16 +7,23 @@
   const api = path => globalThis.KHQuantMarketBridge.request(path);
   const label = method => globalThis.KHQuantMethods?.label(method) || method || '结构与量价';
   function status(message, failed=false) { $('market-load-state').textContent=message; $('market-load-state').classList.toggle('task-error',failed); }
+  const SAVED_WINDOW_DAYS=7;
+  function savedStamp(row) {
+    const text=String(row.created_at||'');
+    const parsed=Date.parse(/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(text)?text.replace(' ','T')+'+08:00':text);
+    return Number.isFinite(parsed)?parsed:null;
+  }
   async function refreshSaved() {
     const sequence=++savedSequence, select=$('market-saved-select'), previous=select.value;
     try {
       const value=await api('/api/runs?kind=scan&limit=100');
       if(sequence!==savedSequence)return;
-      const rows=(Array.isArray(value)?value:value.runs||[]).filter(row=>row.kind==='scan');
-      select.innerHTML=rows.length?rows.map(row=>{const s=row.summary||{}, method=s.analysis_method||s.method_context?.analysis_method;return `<option value="${esc(row.run_id)}">${esc(s.data_range?.end||s.data_end||'日期未提供')} · ${esc(label(method))} · 保存于 ${esc(String(row.created_at||'').slice(0,16).replace('T',' '))}</option>`;}).join(''):'<option value="">尚无保存结果</option>';
+      const cutoff=Date.now()-SAVED_WINDOW_DAYS*24*3600*1000;
+      const rows=(Array.isArray(value)?value:value.runs||[]).filter(row=>row.kind==='scan').filter(row=>{const stamp=savedStamp(row);return stamp==null||stamp>=cutoff;});
+      select.innerHTML=rows.length?rows.map(row=>{const s=row.summary||{}, method=s.analysis_method||s.method_context?.analysis_method;return `<option value="${esc(row.run_id)}">${esc(s.data_range?.end||s.data_end||'日期未提供')} · ${esc(label(method))} · 保存于 ${esc(String(row.created_at||'').slice(0,16).replace('T',' '))}</option>`;}).join(''):'<option value="">近7天尚无保存结果</option>';
       if(rows.some(row=>row.run_id===previous))select.value=previous;
       $('market-open-saved').disabled=!select.value||opening;
-      if(!rows.length)status('尚无保存结果。选择方法和条件后，可更新方法结果。');
+      if(!rows.length)status('保存结果默认只保留近7天；当前窗口内尚无结果，选择条件后可更新方法结果。');
     } catch(error) {if(sequence===savedSequence)status(`保存结果读取失败：${error.message}`,true);}
   }
   async function openSelected() {
@@ -25,6 +32,13 @@
     try {await globalThis.KHQuantMarketBridge.openSaved(id);}
     catch(error){status(`结果读取失败：${error.message}`,true);}
     finally {opening=false;$('market-open-saved').disabled=!$('market-saved-select').value;}
+  }
+  async function coverageHint() {
+    try {
+      const data=await api('/api/data/status');
+      if(data&&data.available&&data.coverage_clamped&&data.covered_end&&data.end&&data.covered_end!==data.end)
+        status(`本地行情最后完整覆盖日为 ${data.covered_end}（${data.covered_end_symbols} 只）；最新日 ${data.end} 仅 ${data.latest_symbols} 只。全市场扫描将按 ${data.covered_end} 计算，补齐全市场行情后可扫描最新日。`);
+    } catch(error) { /* 覆盖提示读取失败不阻塞页面 */ }
   }
   function syncFilters() {document.querySelectorAll('[data-market-filter]').forEach(button=>button.setAttribute('aria-pressed',String(button.dataset.marketFilter===$('scan-filter').value)));}
   function update(result) {
@@ -84,10 +98,11 @@
   }
   function onTab(tab) {
     globalThis.KHQuantMarketList?.onRoute();
-    if(tab==='backtest'){
-      if(!$('market-backtest-end').value)$('market-backtest-end').value=$('scan-end').value;
-      refreshBacktests();
-    }
+  }
+  function onBacktest() {
+    globalThis.KHQuantMarketList?.onRoute();
+    if(!$('market-backtest-end').value)$('market-backtest-end').value=$('scan-end').value;
+    refreshBacktests();
   }
   $('market-conditions-toggle').addEventListener('click',()=>{$('market-conditions').open=!$('market-conditions').open;});
   $('market-conditions').addEventListener('toggle',()=>$('market-conditions-toggle').setAttribute('aria-expanded',String($('market-conditions').open)));
@@ -99,7 +114,6 @@
   $('market-backtest-form').addEventListener('submit',submitBacktest);
   $('market-backtest-method').addEventListener('change',()=>{backtestContext={};$('market-backtest-state').textContent='已更改方法；其余参数使用模拟账户中的草稿，运行前请检查。';});
   $('market-refresh-backtests').addEventListener('click',refreshBacktests);
-  globalThis.KHQuantMarketWorkspace={update,onTab,draftBacktest,refreshSaved};
-  refreshSaved();
-  if(!$('scan-backtest-panel').hidden)onTab('backtest');
+  globalThis.KHQuantMarketWorkspace={update,onTab,onBacktest,draftBacktest,refreshSaved};
+  refreshSaved().then(coverageHint);
 })();

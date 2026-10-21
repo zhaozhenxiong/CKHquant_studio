@@ -196,7 +196,7 @@
   bindAction('light-export-trades',()=>{if(!result)return;const trades=result.comparisons[$('light-account').value].trades||[],cols=['date','symbol','action','shares','price','fee','position_after','cash_after','reason','share_delta','weight_before','weight_after','trade_weight_delta'],q=x=>'"'+String(x??'').replaceAll('"','""')+'"';download('KHQuant-trades.csv','\ufeff'+[cols,...trades.map(t=>cols.map(c=>t.execution_change?.[c]??t[c]))].map(r=>r.map(q).join(',')).join('\r\n'),'text/csv;charset=utf-8');},'accounts');
   $('light-account').addEventListener('change',renderAccount);$('light-chart-mode').addEventListener('change',renderAccount);bindAction('light-refresh',refresh);
   bindAction('open-light-analysis',()=>transferToPrediction(globalThis.KHQuantMethods.analysisContext()),'prediction');
-  bindAction('open-account-analysis',()=>transferToAccounts(globalThis.KHQuantMethods.analysisContext()),'accounts');
+  bindAction('open-account-analysis',()=>{const context=globalThis.KHQuantMethods.analysisContext();globalThis.KHQuantMarketWorkspace?.draftBacktest({symbol:context.symbol,data_end:context.end},{start:context.start,end:context.end,analysis_method:'structure'});},'accounts');
   $('light-feature-profile').addEventListener('change',()=>{updateFeatureControls();refresh();});
   for(const key of ['lookback','horizon','samples','seed','device','feature-profile','score-type'])$('light-sim-'+key).addEventListener('change',()=>{if(key==='feature-profile'){$('light-score-model').value='';refresh();}updateSimulationControls();});
   window.addEventListener('khquant:task-history-changed',()=>{const route=globalThis.KHQuantNavigation?.parse();if(route?.view==='simulation'||route?.view==='watchlist'&&route?.tab==='accounts')refresh();});

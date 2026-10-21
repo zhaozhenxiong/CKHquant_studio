@@ -6,6 +6,7 @@ from functools import lru_cache
 import hashlib
 import importlib.metadata
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -15,7 +16,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from my_strategy.core.paths import ARTIFACT_ROOT, PROJECT_ROOT, RAW_DATA_ROOT
+from my_strategy.core.paths import ARTIFACT_ROOT, PROCESSED_DATA_ROOT, PROJECT_ROOT, RAW_DATA_ROOT
 from my_strategy.runtime_env import runtime_resource_root
 
 class MissingHistoricalBars(ValueError):
@@ -184,6 +185,44 @@ def latest_market_date(end: str | None = None, *, db_path: str | Path | None = N
         return connection.execute("SELECT MAX(date) FROM stock_daily_normalized WHERE date <= ?", (cutoff.date().isoformat(),)).fetchone()[0]
 
 
+def covered_market_date(end: str | None = None, *, db_path: str | Path | None = None,
+                        lookback: int = 15, min_coverage: float = 0.9) -> dict[str, Any] | None:
+    """Latest market date with whole-universe coverage, immune to single-stock bumps.
+
+    ``latest_market_date`` is MAX(date) over any stock, so one updated stock
+    (e.g. a watchlist refresh) lifts the scan target onto a day the rest of the
+    market does not have, and every other stock then fails its target-day check.
+    This variant reads recent per-day distinct-stock counts (date-indexed, ~ms)
+    and picks the newest day reaching ``min_coverage`` of the window's best
+    count. When the coverage query itself is unavailable the caller keeps the
+    legacy MAX(date) answer rather than failing the scan.
+    """
+    latest = latest_market_date(end, db_path=db_path)
+    if latest is None:
+        return None
+    info: dict[str, Any] = {"date": latest, "requested_latest": latest, "symbols": None,
+                            "requested_symbols": None, "reference_symbols": None,
+                            "clamped": False, "coverage_check": "unavailable"}
+    try:
+        with _connection(db_path) as connection:
+            rows = connection.execute(
+                "SELECT date, COUNT(DISTINCT stock) FROM stock_daily_normalized"
+                " WHERE date <= ? GROUP BY date ORDER BY date DESC LIMIT ?",
+                (latest, max(1, int(lookback)))).fetchall()
+    except (FileNotFoundError, OSError, sqlite3.Error):
+        return info
+    if not rows:
+        return info
+    reference = max(row[1] for row in rows)
+    threshold = max(1, math.ceil(reference * min_coverage))
+    for day, count in rows:
+        if count >= threshold:
+            info.update(date=day, symbols=count, requested_symbols=rows[0][1],
+                        reference_symbols=reference, clamped=day != latest, coverage_check="ok")
+            break
+    return info
+
+
 def data_status(*, db_path: str | Path | None = None, refresh: bool = False) -> dict[str, Any]:
     path = raw_path(db_path)
     if not path.is_file():
@@ -196,8 +235,11 @@ def data_status(*, db_path: str | Path | None = None, refresh: bool = False) -> 
             unverified = "SUM(CASE WHEN has_trade_price IS NULL OR has_trade_price <> 1 THEN 1 ELSE 0 END)" if "has_trade_price" in columns else "COUNT(*)"
             summary = dict(connection.execute(f"SELECT MIN(date) AS start,MAX(date) AS end,COUNT(*) AS rows,COUNT(DISTINCT stock) AS symbols,{legacy} AS legacy_fuyao_bars,{unverified} AS unverified_trade_price_bars FROM stock_daily_normalized").fetchone())
             latest = connection.execute("SELECT COUNT(*) FROM stock_daily_normalized WHERE date=?", (summary["end"],)).fetchone()[0]
+        covered = covered_market_date(db_path=path) or {}
         return {"available": True, "raw_db": str(path), **summary, "data_end": summary["end"], "latest_date": summary["end"], "stocks": summary["symbols"],
                 "source": "本地 SQLite 原始行情", "latest_symbols": latest,
+                "covered_end": covered.get("date"), "covered_end_symbols": covered.get("symbols"),
+                "coverage_clamped": bool(covered.get("clamped")),
                 "price_basis": "mixed_legacy_adjustment_unverified" if summary["legacy_fuyao_bars"] else "unadjusted", "volume_unit": "shares", "amount_unit": "CNY", "frequencies": ["日线", "周线", "月线"]}
 
     return read_status(path, compute, refresh=refresh)
@@ -230,7 +272,9 @@ def native_runtime():
         allowed_hashes.update(entry["sha256"] for entry in index["wheels"])
     if not source_install and (not wheel_hash or wheel_hash not in allowed_hashes):
         raise RuntimeError("CZSC 安装来源不是冻结附件构建；同版本 PyPI 核心与附件不一致")
-    os.environ.setdefault("CZSC_HOME", str(ARTIFACT_ROOT / "czsc-cache"))
+    # The vendored runtime creates its home/cache directory on import; keep it
+    # under the processed data cache so artifacts/ stays free of empty strays.
+    os.environ.setdefault("CZSC_HOME", str(PROCESSED_DATA_ROOT / "czsc" / "czsc-home"))
     import czsc
     return czsc
 

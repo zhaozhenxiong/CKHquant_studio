@@ -15,11 +15,11 @@ def structure_projection(result):
         row.update(structure_only=True, capabilities=capabilities, reference_points=[],
                    action="WAIT", emitted=False, reference_position_schema=None)
         row["agents"] = {key: value for key, value in row.get("agents", {}).items()
-                         if key in {"structure", "wyckoff"}}
+                         if key in {"structure", "wyckoff", "ict"}}
         if isinstance(row.get("consensus"), dict):
             row["consensus"] = project_row(row["consensus"])
         for event in row.get("source_reference_points", []) + row.get("events", []):
-            if event.get("reference_layer") == "source" or event.get("source") in {"structure", "wyckoff"}:
+            if event.get("reference_layer") == "source" or event.get("source") in {"structure", "wyckoff", "ict"}:
                 event["source_relationship_text"] = "已确认结构与量价来源；实际仓位变化在模拟账户中核验"
                 event.pop("target_change_action", None)
                 event.pop("reference_position_schema", None)

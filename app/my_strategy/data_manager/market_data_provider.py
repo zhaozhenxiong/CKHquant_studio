@@ -1632,6 +1632,7 @@ class UnifiedDataProvider:
                 chunks = [codes[i : i + chunk_size] for i in range(0, len(codes), chunk_size)]
                 chunk_frames: list[pd.DataFrame] = []
                 chunk_errors: list[str] = []
+                chunk_source = ""
                 for chunk in chunks:
                     result = self._call_with_retry(
                         provider,
@@ -1643,6 +1644,7 @@ class UnifiedDataProvider:
                     )
                     if result.ok and result.data is not None:
                         chunk_frames.append(result.data)
+                        chunk_source = chunk_source or (result.source or "")
                     else:
                         chunk_errors.append(result.error or "unknown")
                 if chunk_frames:
@@ -1657,7 +1659,7 @@ class UnifiedDataProvider:
                     )
                     if index > 0:
                         logger.warning("Fallback used: primary=%s resolved by %s", primary, name)
-                    return ProviderResult(True, combined, name, "")
+                    return ProviderResult(True, combined, chunk_source or name, "")
                 errors.append(f"{name}: {' | '.join(chunk_errors)}")
                 continue
             # Fallback path: per-stock fetch for sources without native batch support.
@@ -1669,7 +1671,9 @@ class UnifiedDataProvider:
             if result.ok:
                 if index > 0:
                     logger.warning("Fallback used: primary=%s resolved by %s", primary, name)
-                return ProviderResult(True, result.data, name, "", result.empty_range, result.stock_results)
+                # Preserve the provider's own provenance (e.g. fuyao_unadjusted_v1,
+                # tushare:daily); the runtime source key is only a fallback label.
+                return ProviderResult(True, result.data, result.source or name, "", result.empty_range, result.stock_results)
             errors.append(f"{name}: {result.error}")
         return ProviderResult(False, None, "", " | ".join(errors))
 
@@ -1706,7 +1710,8 @@ class UnifiedDataProvider:
                 failed.append(f"{code}: {result.error or 'empty'}")
         if frames or any(item["status"] == "no_data" for item in outcomes.values()):
             combined = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
-            return ProviderResult(True, combined, provider.name, "", stock_results=outcomes)
+            provenance = next((item["source"] for item in outcomes.values() if item["status"] == "success" and item.get("source")), provider.name)
+            return ProviderResult(True, combined, provenance, "", stock_results=outcomes)
         tail = "; ".join(failed[:5])
         if len(failed) > 5:
             tail += "..."
@@ -1764,7 +1769,9 @@ class UnifiedDataProvider:
             if result.ok:
                 if index > 0:
                     logger.warning("Fallback used: primary=%s resolved by %s", primary, name)
-                return ProviderResult(True, result.data, name, "", result.empty_range, result.stock_results)
+                # Preserve the provider's own provenance (e.g. fuyao_unadjusted_v1,
+                # tushare:daily); the runtime source key is only a fallback label.
+                return ProviderResult(True, result.data, result.source or name, "", result.empty_range, result.stock_results)
             errors.append(f"{name}: {result.error}")
         return ProviderResult(False, None, "", " | ".join(errors))
 

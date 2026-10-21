@@ -103,8 +103,8 @@ def preview_bulk(*, store, checkpoint, raw_db_path=None, kb_db_path=None, fluent
     """Create one complete gap plan, without preparing native observations."""
     if type(batch_size) is not int or not 1 <= batch_size <= 100:
         raise ValueError('batch_size must be 1..100')
-    if type(cpu_workers) is not int or not 1 <= cpu_workers <= 12:
-        raise ValueError('cpu_workers must be 1..12')
+    if type(cpu_workers) is not int or not 1 <= cpu_workers <= 16:
+        raise ValueError('cpu_workers must be 1..16')
     if not 1 <= store.quota_bytes <= MAX_CACHE_QUOTA_BYTES:
         raise ValueError('bulk cache capacity must be positive and at most 64 GiB')
     path = Path(checkpoint).resolve()
@@ -151,6 +151,7 @@ def _verify_summary(summary, frozen, day):
         raise ValueError('bulk per-stock summary identity or SHA mismatch')
     if frozen['action'] == 'missing_price':
         if (summary.get('status') != 'unavailable' or summary.get('structure') is not None or summary.get('wyckoff') is not None or
+                summary.get('ict') is not None or
                 summary.get('reason_codes') != [frozen.get('reason') or 'target_day_price_missing']):
             raise ValueError('bulk missing target price cannot become an available summary')
     else:
@@ -192,8 +193,12 @@ def _read_stock(checkpoint, state, frozen, record):
 
 def _worker_initialize(root, raw_db, stop, quota_bytes):
     global _worker_source, _worker_stop
+    import os
     from threadpoolctl import threadpool_limits
     threadpool_limits(limits=1)
+    # Each pack is read once per process here; a resident hot memo would only
+    # hold memory across the pool, so workers disable the layer.
+    os.environ["KHQUANT_NATIVE_PACK_HOT_ENTRIES"] = "0"
     # Each spawned process owns its connection; the shared CAS and leases use
     # ResearchStore's existing transactional writer protocol.
     _worker_source = IncrementalSource(store=ResearchStore(root, quota_bytes=quota_bytes), raw_db=raw_db)
@@ -272,8 +277,8 @@ def execute_bulk(*, store, checkpoint, budget_seconds=1800, max_stocks=None, cpu
         raise ValueError('budget_seconds must be in (0,86400]')
     if max_stocks is not None and (type(max_stocks) is not int or max_stocks < 1):
         raise ValueError('max_stocks must be a positive integer')
-    if cpu_workers is not None and (type(cpu_workers) is not int or not 1 <= cpu_workers <= 12):
-        raise ValueError('cpu_workers must be 1..12')
+    if cpu_workers is not None and (type(cpu_workers) is not int or not 1 <= cpu_workers <= 16):
+        raise ValueError('cpu_workers must be 1..16')
     if cache_quota_bytes is not None and (type(cache_quota_bytes) is not int or not 1 <= cache_quota_bytes <= MAX_CACHE_QUOTA_BYTES):
         raise ValueError('cache_quota_bytes must be a positive integer at most 64 GiB')
     path = Path(checkpoint).resolve()

@@ -19,7 +19,7 @@ function select(id,initial=''){
  Object.defineProperty(node,'value',{configurable:true,get(){return value;},set(next){value=String(next);}});
  return node;
 }
-select('market-saved-select');element('scan-backtest-panel').hidden=true;
+select('market-saved-select');
 element('scan-end').value='2026-10-15';element('scan-filter').value='all';
 const calls=[],opened=[],transfers=[],tabs=[];
 let answer=async path=>path.startsWith('/api/runs?')?{runs:[]}:path==='/api/light/saved'?{results:[]}:Promise.reject(Error('Unexpected request '+path));
@@ -44,26 +44,38 @@ def run_js(body):
     assert result.returncode == 0, result.stderr
 
 
-def test_saved_scan_choices_preserve_selection_and_ignore_stale_catalog_response():
+def test_saved_scan_choices_keep_recent_window_and_ignore_stale_catalog_response():
     run_js(r'''
-const row=id=>({run_id:id,kind:'scan',created_at:'2026-10-16T09:00:00+08:00',summary:{analysis_method:'structure_kronos_ma_l2',data_range:{end:'2026-10-15'}}});
-answer=async()=>({runs:[row('saved-one'),row('saved-two')]});
-await KHQuantMarketWorkspace.refreshSaved();element('market-saved-select').value='saved-two';
+const recent=new Date(Date.now()-86400000).toISOString(),archived='2026-09-01T09:00:00+08:00';
+const row=(id,stamp=recent)=>({run_id:id,kind:'scan',created_at:stamp,summary:{analysis_method:'structure_kronos_ma_l2',data_range:{end:'2026-10-15'}}});
+answer=async()=>({runs:[row('saved-one'),row('saved-two'),row('archived-old',archived)]});
+await KHQuantMarketWorkspace.refreshSaved();
+assert(!element('market-saved-select').innerHTML.includes('archived-old'),'保存结果默认只保留近7天');
+element('market-saved-select').value='saved-two';
 await KHQuantMarketWorkspace.refreshSaved();assert.equal(element('market-saved-select').value,'saved-two');
 let finishOld;answer=async()=>await new Promise(resolve=>finishOld=resolve);
-const old=KHQuantMarketWorkspace.refreshSaved();await settle();answer=async()=>({runs:[row('newest')]});
-await KHQuantMarketWorkspace.refreshSaved();finishOld({runs:[row('stale')]});await old;
+const oldAnswer=KHQuantMarketWorkspace.refreshSaved();await settle();answer=async()=>({runs:[row('newest')]});
+await KHQuantMarketWorkspace.refreshSaved();finishOld({runs:[row('stale')]});await oldAnswer;
 assert.equal(element('market-saved-select').value,'newest');assert(!element('market-saved-select').innerHTML.includes('stale'));
 assert(calls.every(call=>call.method==='GET'));
 ''')
 
 
+def test_saved_scan_window_older_than_seven_days_shows_empty_notice():
+    run_js(r'''
+answer=async()=>({runs:[{run_id:'archived-old',kind:'scan',created_at:'2026-09-01T09:00:00+08:00',summary:{analysis_method:'structure',data_range:{end:'2026-08-31'}}}]});
+await KHQuantMarketWorkspace.refreshSaved();
+assert(element('market-saved-select').innerHTML.includes('近7天尚无保存结果'));
+assert(element('market-load-state').textContent.includes('近7天'));
+''')
+
+
 def test_saved_result_identity_and_opening_do_not_follow_changed_method_draft():
     run_js(r'''
-element('scan-mode').value='structure';element('scan-end').value='2026-10-16';
+element('scan-end').value='2026-10-16';
 KHQuantMarketWorkspace.update({run_id:'old-frozen',data_end:'2026-10-15',analysis_method:'structure_kronos_ma_l2',method_context:frozen});
 assert(element('market-result-date').textContent.includes('2026-10-15'));assert(element('market-result-date').textContent.includes('L2'));
-assert.equal(element('scan-mode').value,'structure');assert.equal(element('scan-end').value,'2026-10-16');
+assert.equal(element('scan-end').value,'2026-10-16','方法固定为结构与量价，展示保存结果不改写扫描日期');
 element('market-saved-select').value='old-frozen';await fire('market-open-saved','click');
 assert.deepEqual(opened,['old-frozen']);assert.equal(transfers.length,0);assert(calls.every(call=>call.method==='GET'));
 ''')
@@ -73,7 +85,6 @@ def test_backtest_draft_keeps_frozen_forecast_model_and_only_explicitly_transfer
     run_js(r'''
 KHQuantMarketWorkspace.draftBacktest({symbol:'002436',data_end:'2026-10-15'},frozen);
 assert.equal(transfers.length,0);assert.deepEqual(tabs,['backtest']);
-element('scan-mode').value='structure';element('scan-samples').value='8';
 await fire('market-backtest-form','submit',prevent);
 assert.equal(transfers.length,1);const actual=transfers[0];assert.deepEqual(actual.symbols,['002436.SZ']);
 for(const [key,value] of Object.entries(frozen))assert.equal(actual[key],value,key);
@@ -118,22 +129,23 @@ answer=async path=>path==='/api/light/saved'?{results:[
  {cache_key:'saved+one',pin_count:1,created_at:1792126800,identity:{start:'2026-01-01',end:'2026-10-15',sources:[{symbol:'600519.SH'},{symbol:'000001.SZ'}]}},
  {cache_key:'preview',pin_count:0,identity:{start:'2026-01-01',end:'2026-10-15'}}
 ]}:{runs:[]};
-KHQuantMarketWorkspace.onTab('backtest');await settle();const html=element('market-backtest-results').innerHTML;
+KHQuantMarketWorkspace.onBacktest();await settle();const html=element('market-backtest-results').innerHTML;
 assert(html.includes('600519.SH'));assert(html.includes('000001.SZ'));assert(!html.includes('preview'));
 assert(html.includes('result=saved%2Bone'));assert(!html.includes('1792126800'));
 assert.equal(element('market-backtest-end').value,'2026-10-15');assert.equal(transfers.length,0);assert(calls.every(call=>call.method==='GET'));
 ''')
 
 
-def test_three_market_tabs_keep_one_visible_panel_and_clear_board_query():
+def test_two_market_tabs_keep_one_visible_panel_and_backtest_is_a_route():
     run_js(r'''
 const savedLocation=location;global.location={href:'http://127.0.0.1:8124/?board=1#scan',search:'?board=1',hash:'#scan'};
 global.history={state:null,replaceState(state,title,url){const next=new URL(url,'http://127.0.0.1:8124');location.href=next.href;location.search=next.search;location.hash=next.hash;}};
 let boardReads=0;globalThis.KHQuantBoardMethods={onRoute:()=>{}};
 const source=fs.readFileSync(path.join(process.argv[1],'board_panel.js'),'utf8').replace("  if(!$('scan-board-panel'))return;",`\n refresh=async()=>{boardReads++;};globalThis.boardTabs={selectTab,showStock,showBacktest};return;\n`);
 vm.runInThisContext(source);
-for(const tab of ['board','backtest','stock','backtest']){boardTabs.selectTab(tab);for(const name of ['stock','backtest','board']){assert.equal(element('scan-'+name+'-panel').hidden,name!==tab);assert.equal(element('scan-'+name+'-tab').attributes['aria-selected'],String(name===tab));assert.equal(element('scan-'+name+'-tab').tabIndex,name===tab?0:-1);}assert.equal(element('start-scan').hidden,tab!=='stock');assert.equal(memory.get('khquant_scan_tab'),tab);}
-boardTabs.showBacktest();assert.equal(location.search,'');boardTabs.showStock();assert.equal(element('scan-stock-panel').hidden,false);assert.equal(element('scan-backtest-panel').hidden,true);
+for(const tab of ['board','stock','board']){boardTabs.selectTab(tab);for(const name of ['stock','board']){assert.equal(element('scan-'+name+'-panel').hidden,name!==tab);assert.equal(element('scan-'+name+'-tab').attributes['aria-selected'],String(name===tab));assert.equal(element('scan-'+name+'-tab').tabIndex,name===tab?0:-1);}assert.equal(element('start-scan').hidden,tab!=='stock');assert.equal(memory.get('khquant_scan_tab'),tab);}
+boardTabs.showBacktest();assert.equal(location.search,'');assert.equal(location.hash.replace(/^#/,''),'backtest','方法回测是独立页面路由');
+boardTabs.showStock();assert.equal(element('scan-stock-panel').hidden,false);assert.equal(element('scan-board-panel').hidden,true);
 location.hash='#watchlist?tab=accounts&result=saved%2Bkey';assert.deepEqual(KHQuantNavigation.parse(),{view:'watchlist',tab:'accounts',result:'saved+key'});
 assert.equal(transfers.length,0);assert(calls.every(call=>call.method==='GET'));
 ''')

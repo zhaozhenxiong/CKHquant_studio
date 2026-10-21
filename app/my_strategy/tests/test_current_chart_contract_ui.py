@@ -89,7 +89,7 @@ def test_reference_price_line_and_point_only_exist_during_click_window_and_clean
     script = r'''
 const fs=require('fs'),vm=require('vm'),path=require('path'),assert=require('node:assert/strict');
 const root=process.argv[1];require(path.join(root,'chart_evidence.js'));
-global.KHQuantMarkers=require(path.join(root,'chart_markers.js'));require(path.join(root,'wyckoff_markers.js'));
+global.KHQuantMarkers=require(path.join(root,'chart_markers.js'));require(path.join(root,'wyckoff_markers.js'));require(path.join(root,'ict_markers.js'));
 const elements=new Map(),windowListeners={},documentListeners={};
 function newElement(tag='div') {return {tag,dataset:{},style:{},checked:false,hidden:false,disabled:false,
  clientWidth:640,clientHeight:450,offsetWidth:460,offsetHeight:500,value:'',textContent:'',innerHTML:'',children:[],attributes:{},listeners:{},

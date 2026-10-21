@@ -71,14 +71,14 @@ def validate(node: str | None = None) -> dict[str, object]:
     parser.feed((root / "index.html").read_text(encoding="utf-8"))
     if len(parser.ids) != len(set(parser.ids)):
         raise ValueError("Duplicate shell element id")
-    required_views = {"analysis", "scan", "watchlist", "data", "training", "parameters", "simulation"}
+    required_views = {"analysis", "scan", "backtest", "watchlist", "data", "training", "parameters", "simulation"}
     if set(parser.views) != required_views:
-        raise ValueError("The workbench must retain its seven structure, account and training views")
-    if set(parser.routes) != {"analysis", "scan", "watchlist", "data", "simulation"}:
-        raise ValueError("The primary navigation must expose the five lightweight research routes")
+        raise ValueError("The workbench must retain its eight structure, backtest, account and training views")
+    if set(parser.routes) != {"analysis", "scan", "backtest", "watchlist", "data", "simulation"}:
+        raise ValueError("The primary navigation must expose the six lightweight research routes")
     if not required_views.issubset(parser.hash_links):
         raise ValueError("Every retained view needs a reachable link, including advanced training and parameters")
-    defaults = {"analysis-mode":"structure", "scan-mode":"structure", "light-lookback":"128",
+    defaults = {"light-lookback":"128",
                 "light-horizon":"5", "light-samples":"8", "light-device":"auto"}
     for name, expected in defaults.items():
         if parser.select_defaults.get(name) != expected:

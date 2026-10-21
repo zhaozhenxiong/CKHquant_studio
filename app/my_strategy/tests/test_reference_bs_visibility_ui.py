@@ -12,7 +12,7 @@ STATIC = Path(__file__).resolve().parents[1] / 'web_dashboard/static/js'
 HARNESS = r'''
 const fs=require('fs'),vm=require('vm'),path=require('path'),assert=require('node:assert/strict');
 const root=process.argv[1];require(path.join(root,'chart_evidence.js'));
-global.KHQuantMarkers=require(path.join(root,'chart_markers.js'));require(path.join(root,'wyckoff_markers.js'));
+global.KHQuantMarkers=require(path.join(root,'chart_markers.js'));require(path.join(root,'wyckoff_markers.js'));require(path.join(root,'ict_markers.js'));
 const elements=new Map(),listeners={};
 function newElement(){return {dataset:{},style:{},checked:false,hidden:false,disabled:false,value:'',textContent:'',innerHTML:'',children:[],attributes:{},clientWidth:700,clientHeight:400,offsetWidth:400,offsetHeight:400,
 addEventListener(key,fn){this[key]=fn;},getBoundingClientRect:()=>({left:0,top:0}),querySelector:()=>newElement(),replaceChildren(){this.children=[];this.innerHTML='';},append(child){this.children.push(child);},setAttribute(key,value){this.attributes[key]=value;},hasAttribute(key){return key in this.attributes;}};}
@@ -79,7 +79,7 @@ def test_analysis_shell_removes_requested_annotations_and_keeps_working_controls
     })
     assert {
         'history-evidence-table', 'chart-evidence-reset', 'event-list',
-        'analysis-device',
+        'analysis-position',
     }.issubset(shell.ids)
 
 
@@ -129,7 +129,7 @@ function combo(valid,status) {
 for(const [valid,status,sourceVisible] of [[false,'unavailable',true],[false,'complete',true],[true,'unavailable',true],[true,'complete',false]]) {
   state.analysis=combo(valid,status);const original=JSON.stringify(state.analysis);
   ui.prepareMethodLayers(state.analysis);
-  assert.equal(el('layer-method').checked,true);assert.equal(el('layer-sources').checked,sourceVisible);
+  assert.equal(el('layer-sources').checked,sourceVisible);
   ui.renderAnalysis(false);ui.renderEvents();
   assert.equal(candles.markers.some(marker=>marker.text==='法B'),valid&&status==='complete');
   assert.equal(el('event-list').innerHTML.includes('来源 B'),sourceVisible);
@@ -142,7 +142,7 @@ for(const [valid,status,sourceVisible] of [[false,'unavailable',true],[false,'co
 }
 state.analysis={...result(),analysis_method:'structure'};const original=JSON.stringify(state.analysis);
 ui.prepareMethodLayers(state.analysis);ui.renderAnalysis(false);ui.renderEvents();
-assert.equal(el('layer-method').checked,false);assert.equal(el('layer-sources').checked,true);
+assert.equal(el('layer-sources').checked,true);
 assert(el('event-list').innerHTML.includes('来源 B'));assert(!candles.markers.some(marker=>marker.text==='法B'));
 assert.equal(JSON.stringify(state.analysis),original);
 ''')

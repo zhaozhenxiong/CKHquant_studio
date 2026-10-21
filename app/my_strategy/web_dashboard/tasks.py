@@ -212,6 +212,9 @@ class TaskManager:
                        "result": result, "run_id": result["run_id"], "result_saved": True, 'error': result.get('error') if outcome != 'succeeded' else None}
             if "compute_info" in result:
                 updates["compute_info"] = result["compute_info"]
+            linked_board = self._chain_board_features(job["kind"], job.get("spec") or {}, result, outcome)
+            if linked_board is not None:
+                updates["linked_board"] = linked_board
             self._patch(job_id, **updates)
         except Cancelled as exc:
             job = self._patch(job_id, status="cancelled", error=str(exc))
@@ -222,6 +225,40 @@ class TaskManager:
         finally:
             with self._lock:
                 self._cancel.pop(job_id, None)
+
+    def _chain_board_features(self, kind: str, spec: dict[str, Any],
+                              result: dict[str, Any], outcome: str) -> dict[str, Any] | None:
+        """Chain the latest-day board build after a qualifying scan; never fails the scan.
+
+        Board fluent publishes latest-qualified-day generations only, so historical
+        scans skip the build here and stay served by the read-only saved-scan board
+        aggregation. The build itself reuses identity-cached features and published
+        generations; per-stock structure is never recomputed by this path.
+        """
+        if kind != 'scan' or outcome not in {'succeeded', 'partial'}:
+            return None
+        link = spec.get('link_boards')
+        if link is None:
+            link = not spec.get('symbols')
+        if not link:
+            return None
+        try:
+            day = result.get('data_end') or (result.get('data_range') or {}).get('end')
+            if not day:
+                raise ValueError('扫描结果缺少截止日，未联动板块')
+            from my_strategy.services.board_fluent import latest_qualified_price_date
+            latest = latest_qualified_price_date()
+            if str(day)[:10] != latest:
+                raise ValueError(f'板块发布仅覆盖最新合格行情日 {latest}；历史扫描由保存结果的板块汇总只读呈现')
+            from my_strategy.storage.board_knowledge import BoardKnowledgeStore
+            knowledge = BoardKnowledgeStore(readonly=True)
+            if not [row for row in knowledge.catalog(current=True) if row['kind'] in {'industry', 'concept'}]:
+                raise ValueError('板块成员库尚未完成首次刷新，未联动；请先在板块页更新当前成员')
+            linked = self.submit('board_features', {'mode': 'current_reference', 'price_date': latest,
+                                                    'with_native': True})
+            return {'job_id': linked['job_id'], 'status': linked['status'], 'price_date': latest}
+        except Exception as exc:
+            return {'skipped': True, 'reason': str(exc)}
 
     def _finish_research_run(self, job: dict[str, Any]) -> None:
         if not job.get("run_id") or not (job["kind"] in {"model_training", "model_validation"} or job["spec"].get("research")):
@@ -343,7 +380,8 @@ class TaskManager:
             from my_strategy.services.daily_feature_sync import sync_daily_features, SyncCancelled
             try:
                 result = sync_daily_features(sync_id=spec.get('resume_sync_id'), source_root=PROJECT_ROOT,
-                    cpu_workers=spec.get('cpu_workers', 1), stock_batch_size=spec.get('stock_batch_size', 360),
+                    cpu_workers=spec.get('cpu_workers') or min(12, max(1, (os.cpu_count() or 2) - 4)),
+                    stock_batch_size=spec.get('stock_batch_size', 360),
                     progress=progress, check_cancel=lambda: self._check(job_id))
             except SyncCancelled as exc:
                 raise Cancelled(str(exc)) from exc

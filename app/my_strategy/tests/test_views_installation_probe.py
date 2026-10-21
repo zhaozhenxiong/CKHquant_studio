@@ -41,7 +41,7 @@ def test_every_v102_field_is_required_and_type_checked(view_report):
 
 
 @pytest.mark.parametrize('identifier', ['light-sim-form','light-saved','light-accounts-state','light-results',
-    'light-daily','light-history-window','layer-method','layer-sources','analysis-prediction','board-method-panel'])
+    'light-daily','light-history-window','layer-signals','layer-sources','analysis-prediction','board-method-panel'])
 def test_shipped_navigation_requires_actual_control_ancestry(identifier):
     html=(Path(installation.__file__).parent/'my_strategy/web_dashboard/static/index.html').read_text(encoding='utf-8')
     with pytest.raises(RuntimeError,match='v1.0.2'):

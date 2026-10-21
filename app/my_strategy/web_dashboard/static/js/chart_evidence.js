@@ -14,7 +14,7 @@
   const currentEvidenceConsensus = (row, config = null, version = '') => ['trend_consensus','reference_position_v1'].includes(consensusVersion(row,config,version));
   const isTrendConsensus = (row, config = null, version = '') => ['trend_consensus','reference_position_v1'].includes(consensusVersion(row,config,version));
   const referenceMode = (...records) => records.some((item) => item?.analysis_mode === 'reference' || item?.reference_only === true || item?.account_scope === 'none');
-  const agentKeys = (row, consensus) => referenceMode(row,consensus) ? ['ma','structure','wyckoff'] : Object.keys(labels);
+  const agentKeys = (row, consensus) => referenceMode(row,consensus) ? ['ma','structure','wyckoff','ict'] : Object.keys(labels);
   function methodMarkerInputs(result, symbol = result?.symbol) {
     const view=result?.method_view, cutoff=date(result?.as_of || result?.data_end);
     if(view?.schema!=='method_display_v1' || view.valid!==true || view.status!=='complete'
@@ -39,7 +39,7 @@
       return item.reference_only === true && item.symbol === symbol && /^\d{4}-\d{2}-\d{2}T/.test(String(known || '')) && sameDay && atCutoff
         && clocks.every((clock) => Number.isFinite(Date.parse(clock)) && Date.parse(clock) <= Date.parse(known))
         && item.evidence_visible !== false && item.excluded !== true && ['BUY','SELL'].includes(item.action || item.side)
-        && (layer !== 'source' || item.confirmed === true && item.candidate_eligible !== false && item.input_eligible !== false && ['ma','structure','wyckoff'].includes(item.source));
+        && (layer !== 'source' || item.confirmed === true && item.candidate_eligible !== false && item.input_eligible !== false && ['ma','structure','wyckoff','ict'].includes(item.source));
     };
     const sources = (result.source_reference_points || []).filter((item) => visible(item,'source')).map((item) => ({...item,action:item.action || item.side,reference_layer:'source',source_frequency:'日线',evidence_date:date(item.first_available_at || item.available_at)}));
     const finals = (result.reference_points || []).filter((item) => visible(item,'consensus')).map((item) => ({...item,reference_layer:'consensus',source:'reference_consensus',source_frequency:item.source_frequency || '日线',evidence_date:date(item.first_available_at || item.available_at)}));
@@ -53,7 +53,7 @@
   }
 
 
-  const labels = {ma:'均线 ML',structure:'CZSC 结构',wyckoff:'威科夫量价',high_return:'高收益二阶段'};
+  const labels = {ma:'均线 ML',structure:'CZSC 结构',wyckoff:'威科夫量价',ict:'ICT 流动性',high_return:'高收益二阶段'};
   function highReturnTargetText(target) {
     const net = finite(target?.min_net_return) ? target.min_net_return : .08;
     const risk = finite(target?.min_r_multiple) ? target.min_r_multiple : 2;
@@ -64,6 +64,7 @@
   Object.assign(reasonLabels,{candidate_evidence_contract_unavailable:'缺少候选评估契约',evidence_state_input_unavailable:'当日状态输入未通过',evidence_snapshot_identity_unavailable:'缺少当日证据快照身份',current_state_unavailable:'当日状态未保存',current_state_price_mismatch:'状态参考价与判断日行情不一致',current_state_not_observable:'状态依赖在判断时点尚不可见',active_evidence_expired_or_invalid:'原始证据已过期或失效',ma_frozen_model_contract_unverified:'均线模型冻结契约未核验',ma_candidate_risk_contract_mismatch:'均线模型候选或风险契约不匹配',high_return_candidate_risk_contract_mismatch:'高收益模型候选或风险契约不匹配',high_return_frozen_model_contract_unverified:'高收益模型冻结契约未核验',high_return_score_date_mismatch:'高收益评分日期与判断日不一致',ma_causal_sell_origin_unavailable:'缺少仍有效的均线趋势失效证据',structure_current_support_invalid:'结构支撑或阻力当前无效',structure_current_price_invalidated:'当日价格已突破结构失效边界',wyckoff_strength_below_threshold_or_opposing:'量价强度不足或反向强度占优',currently_revalidated_candidate_support:'已按当日状态复核候选支持',no_current_direction_support:'当日状态不支持方向',no_fresh_qualified_opportunity:'本日没有新的合格机会',fresh_candidate_direction_mismatch:'新候选方向与仲裁支持方向不一致',active_evidence_permanently_invalidated:'原始证据已被当日状态永久失效',invalid_invalidation_reference:'失效记录未指向对应来源的原始事件',ma_current_input_unavailable:'当日均线输入不可用',ma_current_complete_lineage_unavailable:'当日均线完整评分身份不可用',ma_current_entry_probability_veto:'当日均线入场评分未过门槛',structure_current_input_or_confirmation_unavailable:'当日结构输入或确认时间不可用',structure_current_support_invalidated:'原结构支撑已失效',wyckoff_current_metadata_or_input_unavailable:'当日量价时点或输入不可用',wyckoff_current_strength_or_range_invalidated:'原量价方向或价格区间已失效',risk_inputs_unavailable:'风险输入不可用',invalid_causal_stop:'因果止损价无效',stop_distance_exceeds_frozen_maximum:'止损距离超过冻结上限'});
   Object.assign(reasonLabels,{candidate_risk_ineligible:'候选未通过风险检查，未评估高收益概率',risk_blocked:'候选被风险阻止，未评估',input_ineligible:'评分输入未通过资格检查',model_unavailable:'该时点缺少兼容模型',identity_error:'已有评分的模型身份核验失败',ma_candidate_out_of_scope:'该候选不在均线模型已验证的适用范围',candidate_envelope_mismatch:'候选人口与模型训练范围不一致'});
   Object.assign(reasonLabels,{risk_blocked_unscored:'风险阻止候选，高收益未评估',native_evidence_contract_unverified:'独立来源的原生证据契约未核验',original_pattern_identity_unavailable:'缺少原始确认模式身份',origin_event_not_observable:'原始确认模式在该时点尚不可知',foreign_support_fact:'持续支持包含其他股票或其他来源的事实',invalid_support_fact:'持续支持事实格式不合格',support_origin_not_observable:'持续支持的原始事件尚不可知',native_structure_input_ineligible:'纯结构依赖行情未通过输入资格',ma_candidate_population_out_of_scope:'均线模型尚未覆盖本次候选人口',ma_candidate_envelope_mismatch:'均线模型的候选人口版本不匹配',ma_candidate_envelope_event_mismatch:'均线评分对应的候选身份与当日新机会不匹配',ma_causal_long_trend_not_supported:'均线长期趋势当前不支持入场',high_return_candidate_population_out_of_scope:'高收益模型尚未覆盖本次候选人口',close_broke_frozen_structure_boundary:'收盘价破坏原结构冻结边界',new_confirmed_opposite_pattern:'新确认反向结构使原支持失效',close_broke_frozen_wyckoff_boundary:'收盘价破坏该量价事件的原失效边界',pending_confirmation_expired:'量价事件超过确认等待期',input_quality_gap:'输入质量缺口使原支持失效'});
+  Object.assign(reasonLabels,{native_ict_input_ineligible:'ICT 依赖行情未通过输入资格',native_ict_dependency_calendar_incomplete:'ICT 依赖区间的核验交易日不完整',ict_setup_no_trade:'ICT 结构未满足确认条件，原清扫事件过期',ict_structural_stop_crossed:'价格破坏 ICT 结构止损，原清扫事件过期',ict_confirmation_window_expired:'ICT 确认等待窗口耗尽，原清扫事件过期',close_broke_frozen_ict_boundary:'收盘价破坏该 ICT 事件的原失效边界',later_event_confirmed:'后续 ICT 事件已确认，原待确认事件结束'});
   Object.assign(reasonLabels,{model_unavailable_at_signal:'信号时点缺少兼容模型',source_candidate_ineligible:'原始候选未通过入场资格'});
   Object.assign(reasonLabels,{risk_atr_unavailable:'入场风险需要的历史波动数据不可用',risk_stop_unavailable_or_broken:'入场风险止损缺失或已被当前价格破坏',risk_distance_below_frozen_minimum:'止损距离低于冻结最小风险距离'});
   Object.assign(reasonLabels,{ma_tactical_weakening_is_not_confirmed_long_trend_failure:'短期转弱，长期趋势失效尚未确认',wyckoff_buy_event_and_continuous_support_below_threshold:'已确认需求事件与当日需求支持均未达门槛',wyckoff_sell_event_and_continuous_support_below_threshold:'已确认供给事件与当日供给支持均未达门槛',wyckoff_current_continuous_support:'当日连续量价证据支持该方向',wyckoff_valid_confirmed_event_support:'原已确认量价事件按专属边界复核仍有效'});
@@ -104,7 +105,7 @@
     const item = agent || {}, model = item.kind === 'model_probability' || item.score_kind === 'model_probability' || !item.kind && ['ma','high_return'].includes(key);
     let summary;
     if (key === 'structure') summary = `买入触发 ${num(item.buy_count,0)} · 卖出触发 ${num(item.sell_count,0)}`;
-    else if (key === 'wyckoff' && !model) summary = `需求 ${ruleScore(item.buy_score)} · 供给 ${ruleScore(item.sell_score)}`;
+    else if ((key === 'wyckoff' || key === 'ict') && !model) summary = `需求 ${ruleScore(item.buy_score)} · 供给 ${ruleScore(item.sell_score)}`;
     else summary = `${key === 'high_return' ? '高收益区间概率' : '入场模型分'} ${probability(item.probability)}`;
     const identity = item.model_identity || {};
     const identityText = ['model_run_id','checkpoint','available_at','train_label_end','actual_training_completed_at','target_contract_hash','manifest_sha256'].filter((field) => identity[field] != null).map((field) => `${({model_run_id:'运行',checkpoint:'检查点',available_at:'可用',train_label_end:'训练标签截止',actual_training_completed_at:'训练完成',target_contract_hash:'目标契约 SHA256',manifest_sha256:'模型清单 SHA256'})[field]} ${identity[field]}`).join(' · ');
@@ -241,6 +242,19 @@
         : finite(eventDemand) && finite(eventSupply) && Number(eventDemand) === 0 && Number(eventSupply) === 0
           ? '当时有效的事件强度两侧均为0；当日连续需求与供给由价量单独计算，仍可为非零。待测试、强度到期或失效的事件不等于有效已确认支持，具体状态可在原始事件明细核对。'
           : '事件强度反映当时可知且仍有效的量价事件；连续支持由当日价量单独计算。最终有效支持与实际加权贡献以已保存判断为准，规则分不是盈利概率。';
+    } else if (key === 'ict') {
+      const buyNow = item.current_demand ?? item.buy_strength ?? item.buy_score, sellNow = item.current_supply ?? item.sell_strength ?? item.sell_score;
+      if (finite(buyNow) && finite(sellNow)) {
+        view.summary = `当日买方流动性 ${ruleScore(buyNow)} · 当日卖方流动性 ${ruleScore(sellNow)}`;
+        view.secondary = `事件衰减强度：买方 ${ruleScore(item.event_demand ?? buyNow)} · 卖方 ${ruleScore(item.event_supply ?? sellNow)}`;
+        view.status = item.input_eligible === false || item.status === 'input_ineligible' || opinion?.status === 'input_ineligible' ? 'input_unavailable' :
+          opinion?.status === 'unavailable' ? 'unavailable' : ['BUY','SELL'].includes(opinion?.judgment) ? 'current_supported' :
+          opinion?.judgment === 'CONFLICT' ? 'current_conflict' : 'available';
+      } else view.summary = `买方流动性 ${ruleScore(item.buy_strength ?? item.buy_score)} · 卖方流动性 ${ruleScore(item.sell_strength ?? item.sell_score)}（事件衰减强度）`;
+      if (item.input_eligible === false || item.status === 'input_ineligible' || opinion?.status === 'input_ineligible') view.status = 'input_unavailable';
+      view.explanation = view.status === 'input_unavailable'
+        ? 'ICT 依赖行情未通过核验，缺失或无效的评分保持不可用。'
+        : '事件强度反映当时可知且仍有效的 ICT 流动性事件，按冻结规则衰减；ICT 是价格行为假设，规则分不是盈利概率。';
     } else if (key === 'high_return') {
       const status = highReturnState(item,opinion);
       view.evaluationStatus = status;
@@ -284,7 +298,7 @@
   }
   function agentDetailsHtml(row, key, view, opinion = null) {
     const item = row?.agents?.[key] || {}, state = opinion?.current_state || item.current_state || {};
-    const model = !['structure','wyckoff'].includes(key) || view.kind === '模型概率';
+    const model = !['structure','wyckoff','ict'].includes(key) || view.kind === '模型概率';
     const savedText = (value) => value && typeof value === 'object' ? JSON.stringify(value) : String(value ?? '');
     let paragraphs = [];
     if (model) {
@@ -313,7 +327,7 @@
         if (!supplied.length) paragraphs.push(`本日未提供可用模型身份；${view.reason || view.evaluationLabel || '未评分'}。`);
       } else if (missing.length) paragraphs.push(supplied.length ? `未提供：${missing.join('、')}；这些身份字段不能从概率反推。` : `本日未提供模型身份；${view.reason || view.evaluationLabel || '该日期未保存模型评分及谱系'}。`);
     } else {
-      paragraphs.push(`规则口径：${key === 'structure' ? '当时已确认结构的支撑、阻力与买卖方向事实；入场风险资格另行核验。' : '当时因果量价事件与当日连续需求／供给强度；规则分不是盈利概率。'}`);
+      paragraphs.push(`规则口径：${key === 'structure' ? '当时已确认结构的支撑、阻力与买卖方向事实；入场风险资格另行核验。' : key === 'ict' ? '当时因果 ICT 流动性清扫、严格确认与失效事件；ICT 是价格行为假设，规则分不是盈利概率。' : '当时因果量价事件与当日连续需求／供给强度；规则分不是盈利概率。'}`);
       const ruleIdentity = item.rule_identity || {};
       const ruleVersion = ruleIdentity.version || item.version;
       const snapshot = ruleIdentity.snapshot_id || item.snapshot_id || item.source_id;
@@ -348,7 +362,7 @@
   function agentOverviewHtml(row, consensus = null, config = null) {
     if (row?.position_reference?.schema === 'reference_position_v1' || consensusVersion(consensus,config) === 'reference_position_v1') {
       const agents = row?.agents || consensus?.agents || {};
-      const sources = [['ma','联合方向模型'],['structure','已确认结构'],['wyckoff','因果量价']];
+      const sources = [['ma','联合方向模型'],['structure','已确认结构'],['wyckoff','因果量价'],['ict','ICT 流动性']];
       const body = sources.map(([key,label]) => {
         const item = agents[key] || {}, text = key === 'ma' ? trendProbabilities(item).summary : `买方 ${ruleScore(item.buy_strength)} · 卖方 ${ruleScore(item.sell_strength)}`;
         const status = key === 'ma' && item.status === 'model_unavailable' ? '缺当日可用模型' : statusLabel(item.status);
@@ -466,7 +480,7 @@
     const side = finalSide(row), arbiter = row.agents?.arbiter, weighted = weightedConsensus(row,config,version);
     if (currentVersion !== 'trend_consensus') return '<section class="consensus-result"><strong>该仲裁记录已退役</strong><p>历史身份不具备当前判断资格，请查看归档证据。</p></section>';
     const label = isTrendConsensus(row,config,version) ? `趋势共识策略 · 方向诊断：${side || judgmentLabel(row.action)}` : side ? `${side} · 最终${side === 'B' ? '买点' : '卖点'}` : '观察 · 本日未生成最终买卖点';
-    const familyLabels = {ma:'均线／辅助结构',structure:'独立结构',wyckoff:'威科夫量价'};
+    const familyLabels = {ma:'均线／辅助结构',structure:'独立结构',wyckoff:'威科夫量价',ict:'ICT 流动性'};
     const families = (names) => (Array.isArray(names) ? names : []).map((key) => familyLabels[key] || key).join('、');
     const familyText = finite(row.buy_independent_count) && finite(row.sell_independent_count) ? `独立证据家族：买 ${num(row.buy_independent_count,0)}${row.buy_independent_families?.length ? `（${families(row.buy_independent_families)}）` : ''} · 卖 ${num(row.sell_independent_count,0)}${row.sell_independent_families?.length ? `（${families(row.sell_independent_families)}）` : ''}` : '';
     const codes = opinionReasons(row), stateLabel = (value) => ({neutral:'中性',bullish:'看多',bearish:'看空',NEUTRAL:'中性',BULLISH:'看多',BEARISH:'看空'})[value] || String(value || '—');
@@ -510,7 +524,7 @@
   function referenceSelection(context) {
     if (context.groups?.length && context.groups.every((group) => group.kind === 'inspection')) return null;
     const {selected,entries,row,decision} = popupSelection(context);
-    if (entries.length && entries.every((entry) => entry.row?.source === 'wyckoff' && (entry.row?.event || entry.row?.event_type))) return null;
+    if (entries.length && entries.every((entry) => ['wyckoff','ict'].includes(entry.row?.source) && (entry.row?.event || entry.row?.event_type))) return null;
     if (entries.length && entries.every((entry) => entry.kind === 'execution')) return null;
     const finalEntry = entries.find((entry) => entry.displayed !== false && ['consensus','reference_consensus'].includes(entry.row?.source)) || entries.find((entry) => entry.displayed !== false);
     const event = finalEntry?.row || {};
@@ -533,15 +547,18 @@
     const visible = groups.filter((group) => group.visible !== false);
     const selectedGroup = groups.find((group) => group.entries?.some((entry) => entries.includes(entry)));
     const formingProjection = frequency !== '日线' && selectedGroup?.daily_confirmed && selectedGroup?.period_status === 'forming';
-    const dailyLabel = selectedGroup?.kind === 'wyckoff' ? '日线事件已可知' : '日线已确认';
+    const dailyLabel = ['wyckoff','ict'].includes(selectedGroup?.kind) ? '日线事件已可知' : '日线已确认';
     const periodText = formingProjection ? ` · ${dailyLabel}／周期形成中` : frequency !== '日线' && selectedGroup?.daily_confirmed ? ` · ${dailyLabel}／周期闭合 ${selectedGroup.closed_at || '时间待核验'}` : groups.some((group) => group.closed_at) ? ` · 周期闭合 ${groups.find((group) => group.closed_at)?.closed_at}` : '';
     const anchors = reference?.anchor_dates?.length ? `<p class="subtle">原始结构／事件锚点 ${esc(reference.anchor_dates.join('、'))} · 锚点不替代信号可知日</p>` : '';
     const badges = visible.map((group) => {
       const amount = group.event_count || group.entries?.length || 1;
       const wyckoff = amount === 1 ? `W ${esc(group.event_type)}${group.confirmed ? '确认' : '待测试'}`
         : `量价${group.action === 'BUY' ? '需求' : '供给'} ×${amount} · 已确认 ${group.confirmed_count ?? group.entries?.filter((entry) => entry.row?.confirmed === true).length ?? 0}／待测试 ${group.pending_count ?? group.entries?.filter((entry) => entry.row?.confirmed !== true).length ?? 0}`;
+      const ict = amount === 1 ? `ICT ${esc(group.event_type)}${group.confirmed ? '确认' : '待确认'}`
+        : `ICT${group.action === 'BUY' ? '买方' : '卖方'}流动性 ×${amount} · 已确认 ${group.confirmed_count ?? group.entries?.filter((entry) => entry.row?.confirmed === true).length ?? 0}／待确认 ${group.pending_count ?? group.entries?.filter((entry) => entry.row?.confirmed !== true).length ?? 0}`;
       const referencePosition = group.consensus_version === 'reference_position_v1' || group.entries?.some(entry => entry.row?.reference_position_schema === 'reference_position_v1');
-      return `<span class="badge ${group.action === 'BUY' ? 'buy' : 'sell'}">${group.kind === 'wyckoff' ? wyckoff : `${group.kind === 'source_reference' ? `${group.source_label || group.sources?.join('、') || '独立'}来源 ` : referencePosition ? '目标变化 ' : '最终共识 '}${group.action === 'BUY' ? 'B' : 'S'}`}</span>`;
+      const kindLabel = group.kind === 'wyckoff' ? wyckoff : group.kind === 'ict' ? ict : null;
+      return `<span class="badge ${group.action === 'BUY' ? 'buy' : 'sell'}">${kindLabel || `${group.kind === 'source_reference' ? `${group.source_label || group.sources?.join('、') || '独立'}来源 ` : referencePosition ? '目标变化 ' : '最终共识 '}${group.action === 'BUY' ? 'B' : 'S'}`}</span>`;
     }).join('');
     // Show every constituent event of the displayed candle. The date selector
     // above still controls the independent daily reference snapshot.
@@ -549,8 +566,21 @@
       .filter((entry) => entry.row?.source === 'wyckoff' && (entry.row?.event || entry.row?.event_type))
       .sort((a,b) => String(a.first_available_at || a.event_date).localeCompare(String(b.first_available_at || b.event_date)) || String(a.event_id).localeCompare(String(b.event_id)));
     const wyckoffHtml = wyckoffEntries.length ? `<section class="wyckoff-event-details"><strong>本根K线原始量价事件 ${wyckoffEntries.length} 条</strong>${wyckoffEntries.map((entry) => `<p>W ${esc(entry.row.event || entry.row.event_type)} · ${entry.row.side === 'SELL' ? '供给' : '需求'} · ${entry.row.confirmed === true ? '已确认' : '待测试'}<br>原观察 ${esc(entry.row.origin_observed_at || entry.row.observed_at || entry.original_date)} · 首次可用 ${esc(entry.first_available_at || entry.row.available_at)}${entry.row.event_id ? `<br>事件标识 ${esc(entry.row.event_id)}` : ''}${finite(entry.row.invalidation_price) ? `<br>原冻结失效边界 ${esc(num(entry.row.invalidation_price))} 元` : ''}${entry.row.reason_codes?.length ? `<br>${esc(entry.row.reason_codes.map(reason).join('；'))}` : ''}</p>`).join('')}<p class="subtle">● 需求事件 · ■ 供给事件；主图数字为同方向事件数量，包含已确认和待测试。量价事件与最终 B/S 分别记录；周期内日线证据已可知，形成中周/月线仍按其闭合规则参与原生判断。上方日期选择切换当日证据与评分。</p></section>` : '';
-    if(sourceOnly) return `<header class="chart-popup-heading"><div><strong>${esc(frequency)} ${esc(barDate)}</strong><p>结构与量价来源</p></div><button type="button" data-chart-evidence-close aria-label="关闭图表判断">×</button></header><p>已知行情截至 ${esc(selected)} · 收盘参考价 ${num(row?.reference_close)} 元</p>${anchors}${sourcePointsHtml(entries)}${wyckoffHtml}<p>来源确认不代表账户已成交。持仓回测逐日检查卖出、减仓和风险退出。</p>${rawEventsHtml(row,entries,consensus?.version)}<div class="evidence-actions"><button type="button" data-evidence-locate="${esc(selected)}">定位原始证据</button><button type="button" data-evidence-replay="${esc(selected)}">按此日查看结构</button></div>`;
-    return `<header class="chart-popup-heading"><div><strong>${esc(frequency)} ${esc(barDate)}</strong><p>${badges || (inspection ? 'K线评分查看' : '最终判断')} · 点击查看</p></div><button type="button" data-chart-evidence-close aria-label="关闭图表判断">×</button></header><p class="evidence-original-date">${inspection ? '评分日期' : '信号可知日'} ${esc(selected)}${esc(periodText)}</p>${agentOverviewHtml(row,decision,consensus?.config)}${dates.length > 1 || dates.length && frequency !== '日线' ? `<div class="evidence-date-list" aria-label="${inspection ? '周期内评分日期' : '周期内信号与事件可知日期'}">${dates.map((item) => `<button type="button" data-evidence-date="${esc(item)}" aria-pressed="${item === selected}">${esc(item)}</button>`).join('')}</div><p class="subtle">${inspection ? '按核验交易日查看当日评分' : '按首次可知日期查看当日判断'}；点击日期同步对应日线筹码。</p>` : ''}${frequency !== '日线' && !selectedDate ? `<p class="subtle">筹码按所指周期截至 ${esc(profileAsOf || barDate)}；以下判断保留信号可知日。</p>` : ''}${reference?.available_at ? `<p class="subtle">信号首次可用 ${esc(reference.available_at)}</p>` : ''}${anchors}${sourcePointsHtml(entries)}${wyckoffHtml}${consensusHtml(decision,consensus?.config,consensus?.version)}${referenceHtml(row)}${agentsHtml(row,false,decision,consensus?.config,consensus?.version)}${positionHtml(row)}<div class="evidence-actions"><button type="button" data-evidence-locate="${esc(selected)}">定位原始证据</button><button type="button" data-evidence-replay="${esc(selected)}">按此日重新判断</button></div>${rawEventsHtml(row,entries,consensus?.version || consensus?.config?.version)}`;
+    const ictNames = {ict_sweep:'流动性清扫',ict_setup:'严格 ICT 确认',ict_setup_invalidated:'结构失效'};
+    const ictEntries = visible.flatMap((group) => group.kind === 'ict' ? group.entries || [] : [])
+      .filter((entry) => entry.row?.source === 'ict' && (entry.row?.event || entry.row?.event_type))
+      .sort((a,b) => String(a.first_available_at || a.event_date).localeCompare(String(b.first_available_at || b.event_date)) || String(a.event_id).localeCompare(String(b.event_id)));
+    const ictDetail = (event) => {
+      if ((event.event || event.event_type) === 'ict_setup') {
+        const zone = event.ict_entry?.zone, rr = event.ict_gross_rr, target = event.ict_target;
+        return `${zone ? `<br>入场区 ${esc(num(zone[0]))} – ${esc(num(zone[1]))} · CE ${esc(num(event.ict_entry?.ce))}` : ''}${finite(rr) ? `<br>毛 R:R ${esc(num(rr))}（门槛 ${esc(num(event.ict_minimum_rr))}，未计费用）` : ''}${target?.price != null ? `<br>候选目标流动性 ${esc(num(target.price))}（${esc(target.time || '—')} 摆动）` : ''}${event.ict_dealing_range ? `<br>交易区间 ${esc(num(event.ict_dealing_range.low))} – ${esc(num(event.ict_dealing_range.high))} · 均衡 ${esc(num(event.ict_dealing_range.equilibrium))}` : ''}`;
+      }
+      const sweep = event.ict_sweep;
+      return sweep ? `<br>清扫极值 ${esc(num(sweep.extreme))} · 参考摆动 ${esc(num(sweep.reference?.price))}（${esc(sweep.reference?.time || '—')}）` : '';
+    };
+    const ictHtml = ictEntries.length ? `<section class="wyckoff-event-details"><strong>本根K线 ICT 流动性事件 ${ictEntries.length} 条</strong>${ictEntries.map((entry) => `<p>ICT ${esc(ictNames[entry.row.event || entry.row.event_type] || entry.row.event || entry.row.event_type)} · ${entry.row.side === 'SELL' ? '卖方' : '买方'} · ${entry.row.confirmed === true ? '已确认' : '待确认'}<br>原观察 ${esc(entry.row.origin_observed_at || entry.row.observed_at || entry.original_date)} · 首次可用 ${esc(entry.first_available_at || entry.row.available_at)}${entry.row.event_id ? `<br>事件标识 ${esc(entry.row.event_id)}` : ''}${finite(entry.row.invalidation_price) ? `<br>原冻结失效边界 ${esc(num(entry.row.invalidation_price))} 元` : ''}${ictDetail(entry.row)}${entry.row.reason_codes?.length ? `<br>${esc(entry.row.reason_codes.map(reason).join('；'))}` : ''}</p>`).join('')}<p class="subtle">● 买方流动性事件 · ■ 卖方流动性事件；主图数字为同方向事件数量，包含已确认和待确认。ICT 标签是价格行为假设，不证明机构行为；与最终 B/S 分别记录，参考价取信号日收盘，非成交价。</p></section>` : '';
+    if(sourceOnly) return `<header class="chart-popup-heading"><div><strong>${esc(frequency)} ${esc(barDate)}</strong><p>结构与量价来源</p></div><button type="button" data-chart-evidence-close aria-label="关闭图表判断">×</button></header><p>已知行情截至 ${esc(selected)} · 收盘参考价 ${num(row?.reference_close)} 元</p>${anchors}${sourcePointsHtml(entries)}${wyckoffHtml}${ictHtml}<p>来源确认不代表账户已成交。持仓回测逐日检查卖出、减仓和风险退出。</p>${rawEventsHtml(row,entries,consensus?.version)}<div class="evidence-actions"><button type="button" data-evidence-locate="${esc(selected)}">定位原始证据</button><button type="button" data-evidence-replay="${esc(selected)}">按此日查看结构</button></div>`;
+    return `<header class="chart-popup-heading"><div><strong>${esc(frequency)} ${esc(barDate)}</strong><p>${badges || (inspection ? 'K线评分查看' : '最终判断')} · 点击查看</p></div><button type="button" data-chart-evidence-close aria-label="关闭图表判断">×</button></header><p class="evidence-original-date">${inspection ? '评分日期' : '信号可知日'} ${esc(selected)}${esc(periodText)}</p>${agentOverviewHtml(row,decision,consensus?.config)}${dates.length > 1 || dates.length && frequency !== '日线' ? `<div class="evidence-date-list" aria-label="${inspection ? '周期内评分日期' : '周期内信号与事件可知日期'}">${dates.map((item) => `<button type="button" data-evidence-date="${esc(item)}" aria-pressed="${item === selected}">${esc(item)}</button>`).join('')}</div><p class="subtle">${inspection ? '按核验交易日查看当日评分' : '按首次可知日期查看当日判断'}；点击日期同步对应日线筹码。</p>` : ''}${frequency !== '日线' && !selectedDate ? `<p class="subtle">筹码按所指周期截至 ${esc(profileAsOf || barDate)}；以下判断保留信号可知日。</p>` : ''}${reference?.available_at ? `<p class="subtle">信号首次可用 ${esc(reference.available_at)}</p>` : ''}${anchors}${sourcePointsHtml(entries)}${wyckoffHtml}${ictHtml}${consensusHtml(decision,consensus?.config,consensus?.version)}${referenceHtml(row)}${agentsHtml(row,false,decision,consensus?.config,consensus?.version)}${positionHtml(row)}<div class="evidence-actions"><button type="button" data-evidence-locate="${esc(selected)}">定位原始证据</button><button type="button" data-evidence-replay="${esc(selected)}">按此日重新判断</button></div>${rawEventsHtml(row,entries,consensus?.version || consensus?.config?.version)}`;
   }
   function historyPage(rows, requestedPage = 0, pageSize = 20) {
     const sorted = [...(rows || [])].sort((a,b) => date(b.date).localeCompare(date(a.date))), pages = Math.max(1,Math.ceil(sorted.length / pageSize));
@@ -559,7 +589,7 @@
   }
   function statisticsHtml(statistics) {
     if (!statistics || typeof statistics !== 'object') return '';
-    const fields = [['bars','日线'],['source_events','来源事实'],['wyckoff_events','完整量价事件'],['final_points','最终 B/S']];
+    const fields = [['bars','日线'],['source_events','来源事实'],['wyckoff_events','完整量价事件'],['ict_events','ICT 事件'],['final_points','最终 B/S']];
     const sections = [['visible_window','显示窗口'],['full_prefix','完整预热前缀']].map(([key,label]) => {
       const item = statistics[key];
       if (!item || typeof item !== 'object') return '';

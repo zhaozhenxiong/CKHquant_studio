@@ -12,6 +12,7 @@ HARNESS = r'''
 const assert=require('node:assert/strict'),path=require('path'),fs=require('fs'),vm=require('vm');
 global.KHQuantMarkers=require(path.join(process.argv[1],'chart_markers.js'));
 global.KHQuantWyckoffMarkers=require(path.join(process.argv[1],'wyckoff_markers.js'));
+global.KHQuantIctMarkers=require(path.join(process.argv[1],'ict_markers.js'));
 global.KHQuantChartEvidence=require(path.join(process.argv[1],'chart_evidence.js'));
 global.KHQuantAnalysisMethodView=require(path.join(process.argv[1],'analysis_method_view.js'));
 const elements=new Map();
@@ -50,7 +51,7 @@ vm.runInThisContext(fs.readFileSync(path.join(process.argv[1],'workbench.js'),'u
   .replace('async function analyze(query, preserveDates = false, locate = null) {',
     'async function analyze(query, preserveDates = false, locate = null) { globalThis.lastAnalysisQuery=query; return;')
   .replace('init().catch(showError);',
-    'globalThis.workbench={state,bind,refreshLatestDates,refreshData,renderAnalysis,resizeCharts,renderChartPopup,analyzeSymbol,researchSpec,resultResearchContext,applyResearchContext,populateResearchModels};'));
+    'globalThis.workbench={state,bind,refreshLatestDates,refreshData,renderAnalysis,resizeCharts,renderChartPopup,analyzeSymbol,researchSpec,resultResearchContext,applyResearchContext};'));
 workbench.bind();
 async function fire(id,type,event={}){for(const fn of element(id).listeners[type] || [])await fn(event);}
 async function settle(){for(let i=0;i<12;i++)await Promise.resolve();}
@@ -142,7 +143,7 @@ workbench.state.analysis={symbol:'002436.SZ',as_of:dates[1],data_end:dates[1],wy
 workbench.state.query={symbol:'002436.SZ',start:dates[0],end:dates[1]};
 element('view-analysis').hidden=false;element('layer-wyckoff').checked=true;
 workbench.renderAnalysis(false);click({time:dates[0],point:{x:350,y:180}});
-const popup=element('chart-evidence-popup');assert(!popup.hidden);assert.equal(popup.details.length,4);
+const popup=element('chart-evidence-popup');assert(!popup.hidden);assert.equal(popup.details.length,5);
 assert(popup.details.every(node=>node.open));
 popup.querySelector('details[data-agent-details="ma"]').open=false;
 popup.querySelector('details[data-agent-details="wyckoff"]').open=false;popup.scrollTop=321;
@@ -172,8 +173,10 @@ const source={strategy_version:'reference_position_v1',request:{start:'2026-10-0
 await workbench.analyzeSymbol('002436.SZ','2026-09-15',source);
 assert.equal(lastAnalysisQuery.start,'2026-09-01');assert.equal(lastAnalysisQuery.end,'2026-09-15');
 assert.equal(lastAnalysisQuery.as_of,'2026-09-15');assert.equal('account_start' in lastAnalysisQuery,false);
-assert.equal(lastAnalysisQuery.model_run_id,'saved-model');assert.equal(lastAnalysisQuery.calendar_run_id,'verified-calendar');
-assert.deepEqual(lastAnalysisQuery.consensus_config,source.request.consensus_config);
+assert.equal(lastAnalysisQuery.research,true);assert.equal(lastAnalysisQuery.analysis_method,'legacy_reference');
+assert.equal(lastAnalysisQuery.model_family,'current');assert.equal(lastAnalysisQuery.consensus_version,'reference_position_v1');
+assert.equal(lastAnalysisQuery.usage_mode,'historical');assert.equal(lastAnalysisQuery.model_policy,'auto');
+assert.equal('model_run_id' in lastAnalysisQuery,false);assert.equal('consensus_config' in lastAnalysisQuery,false);
 await workbench.analyzeSymbol('002436.SZ','2026-10-09',source);
 assert.equal(lastAnalysisQuery.start,'2026-10-01','valid requested display start is preserved');
 delete source.market_history;
@@ -182,95 +185,37 @@ assert.equal(lastAnalysisQuery.start,'2026-09-15','an older run without a window
 ''')
 
 
-def test_reference_checkpoint_controls_keep_model_context_without_simulated_account():
+def test_fixed_reference_spec_excludes_simulated_account_fields():
     run_js(r'''
-workbench.state.research={calendar_run_id:'calendar',default_consensus_version:'reference_position_v1',
+workbench.state.research={calendar_run_id:'verified-calendar',default_consensus_version:'reference_position_v1',
  models:[{status:'completed',run_id:'new-run',family:'reference_position_v1',strategy_version:'reference_position_v1'}]};
-workbench.state.pendingResearchContexts.analysis={model_run_id:'new-run',consensus_version:'reference_position_v1',
- account_start:'2023-01-01',account_initial_cash:150000,consensus_config:{version:'reference_position_v1'}};
-element('analysis-mode').value='research';element('analysis-model-family').value='current';
-element('analysis-model').value='new-run';element('analysis-model-policy').value='auto';element('analysis-usage-mode').value='historical';
+element('analysis-position').value='20';
 const actual=workbench.researchSpec('analysis');
-assert.equal(actual.consensus_version,'reference_position_v1');assert.equal(actual.model_run_id,'new-run');
-assert.equal(actual.analysis_mode,'reference');assert.equal(actual.account_start,undefined);assert.equal(actual.account_initial_cash,undefined);
-assert.equal(actual.consensus_config.version,'reference_position_v1');
+assert.equal(actual.research,true);assert.equal(actual.analysis_method,'legacy_reference');
+assert.equal(actual.analysis_mode,'reference');assert.equal(actual.model_family,'current');
+assert.equal(actual.consensus_version,'reference_position_v1');assert.equal(actual.usage_mode,'historical');
+assert.equal(actual.model_policy,'auto');assert.equal(actual.device,'auto');
+assert.equal(actual.calendar_run_id,'verified-calendar');assert.equal(actual.current_position_fraction,.2);
+assert.equal('model_run_id' in actual,false);assert.equal('account_start' in actual,false);
+assert.equal('account_initial_cash' in actual,false);assert.equal('consensus_config' in actual,false);
 const context=workbench.resultResearchContext({strategy_version:'reference_position_v1',research:{model_run_id:'new-run'},
  request:{consensus_version:'reference_position_v1',account_start:'2023-01-01',account_initial_cash:150000}});
 assert.equal(context.consensus_version,'reference_position_v1');assert.equal('account_initial_cash' in context,false);
+element('analysis-position').value='101';
+assert.throws(()=>workbench.researchSpec('analysis'),/0至100/);
+element('analysis-position').value='';
+assert.deepEqual(workbench.researchSpec('scan'),{research:false,analysis_mode:'reference',analysis_method:'structure'});
 ''')
 
 
-def test_saved_model_missing_from_recent_list_remains_bound_in_real_select_semantics():
+def test_apply_research_context_only_restores_position_and_rejects_retired():
     run_js(r'''
-// A native select returns an empty value when an absent option is selected.
-const select=element('analysis-model');let selected='',html='';
-Object.defineProperty(select,'innerHTML',{configurable:true,get(){return html;},set(value){
- html=String(value);this.options=[...html.matchAll(/<option value="([^"]*)"/g)].map(match=>({value:match[1]}));selected='';}});
-Object.defineProperty(select,'value',{configurable:true,get(){return selected;},set(value){
- selected=this.options.some(option=>option.value===value) ? value : '';}});
-workbench.state.research={calendar_run_id:'calendar',default_consensus_version:'reference_position_v1',
- models:[{status:'completed',run_id:'recent-run',family:'reference_position_v1',strategy_version:'reference_position_v1'}]};
-const context={research:true,model_family:'current',model_run_id:'old-explicit-run',model_policy:'auto',
- usage_mode:'historical',consensus_version:'reference_position_v1',account_start:'2023-01-01',
- account_initial_cash:150000,consensus_config:{version:'reference_position_v1',max_stock_weight:.1}};
-workbench.applyResearchContext('analysis',context);
-assert.equal(select.value,'old-explicit-run');
-assert(select.options.some(option=>option.value==='old-explicit-run'));
-workbench.populateResearchModels('analysis');
-const actual=workbench.researchSpec('analysis');
-assert.equal(actual.model_run_id,'old-explicit-run');assert.equal(actual.consensus_version,context.consensus_version);
-assert.equal(actual.analysis_mode,'reference');assert.equal(actual.account_start,undefined);assert.equal(actual.account_initial_cash,undefined);
-assert.deepEqual(actual.consensus_config,context.consensus_config);
-assert.throws(()=>workbench.applyResearchContext('analysis',{...context,model_family:'retired_family'}),/已退役/);
-workbench.applyResearchContext('analysis',context);
-select.value='recent-run';await fire('analysis-model','change');
-assert.equal(workbench.state.pendingResearchContexts.analysis,undefined,'the new manual model does not inherit the previous account');
-assert.equal(workbench.researchSpec('analysis').model_run_id,'recent-run');
-assert.equal(workbench.researchSpec('analysis').account_initial_cash,undefined);
-''')
-
-
-def test_absent_saved_pinned_checkpoint_preserves_native_and_new_family_identity():
-    run_js(r'''
-for(const id of ['analysis-model','analysis-checkpoint']){
- const select=element(id);let selected='',html='';
- Object.defineProperty(select,'innerHTML',{configurable:true,get(){return html;},set(value){
-  html=String(value);this.options=[...html.matchAll(/<option value="([^"]*)"/g)].map(match=>({value:match[1]}));
-  if(!this.options.some(option=>option.value===selected))selected='';}});
- Object.defineProperty(select,'value',{configurable:true,get(){return selected;},set(value){
-  selected=this.options.some(option=>option.value===value) ? value : '';}});
-}
-workbench.state.research={default_consensus_version:'reference_position_v1',models:[]};
-element('analysis-end').value='2026-10-12';
-for(const version of ['reference_position_v1']){
- const saved={research:true,model_family:'current',model_run_id:'older-'+version,model_policy:'pinned',
-  model_fold:'2026Q3',usage_mode:'historical',consensus_version:version,consensus_config:{version}};
- workbench.applyResearchContext('analysis',saved);
- assert.equal(element('analysis-model').value,saved.model_run_id);
- assert.equal(element('analysis-checkpoint').value,'2026Q3');assert(!element('analysis-checkpoint').disabled);
- const actual=workbench.researchSpec('analysis');
- assert.equal(actual.model_run_id,saved.model_run_id);assert.equal(actual.model_fold,'2026Q3');
- assert.equal(actual.consensus_version,version);assert.deepEqual(actual.consensus_config,saved.consensus_config);
-}
-''')
-
-
-def test_retired_saved_context_is_rejected_without_changing_current_model():
-    run_js(r'''
-workbench.state.research={models:[{status:'completed',run_id:'active-current',model_family:'current',strategy_version:'reference_position_v1'}]};
-element('analysis-model-family').value='current';element('analysis-mode').value='research';
-workbench.populateResearchModels('analysis');
+element('analysis-position').value='30';
+workbench.applyResearchContext('analysis',{research:true,model_family:'current',consensus_version:'reference_position_v1',
+ current_position_fraction:.45,model_run_id:'saved-run',usage_mode:'historical'});
+assert.equal(element('analysis-position').value,'45','only the reference position is restored into the fixed form');
 assert.throws(()=>workbench.applyResearchContext('analysis',{research:true,model_family:'high_return',model_run_id:'retired',consensus_version:'czsc_trend_consensus'}),/已退役/);
-assert.equal(workbench.state.pendingResearchContexts.analysis,undefined);
-assert(!element('analysis-model').innerHTML.includes('retired'));
-assert(workbench.researchSpec('analysis').model_family==='current');
-const currentContext={research:true,model_family:'current',consensus_version:'reference_position_v1',model_run_id:'active-current',usage_mode:'forward'};
-workbench.applyResearchContext('analysis',currentContext);
-assert.equal(workbench.researchSpec('analysis').usage_mode,'forward');
-const savedPending=workbench.state.pendingResearchContexts.analysis;
-assert.throws(()=>workbench.applyResearchContext('analysis',{...currentContext,usage_mode:'production'}),/旧用途已退役，不恢复资格/);
-assert.equal(workbench.state.pendingResearchContexts.analysis,savedPending);
-assert.equal(element('analysis-usage-mode').value,'forward');
-element('analysis-usage-mode').value='production';
-assert.throws(()=>workbench.researchSpec('analysis'),/旧用途已退役/);
+assert.equal(element('analysis-position').value,'45','a rejected context does not change the form');
+assert.throws(()=>workbench.applyResearchContext('analysis',{research:true,model_family:'current',consensus_version:'reference_position_v1',usage_mode:'production'}),/旧用途已退役/);
+assert.equal(element('analysis-position').value,'45','a retired usage mode leaves the form untouched');
 ''')

@@ -44,10 +44,14 @@ def test_state_tampering_is_rejected():
 
 def test_v1_read_compatibility_replays_wyckoff_without_changing_values():
     from my_strategy.core.run_context import stable_hash
+    from my_strategy.services.czsc_market_features import _validate_input
+    from my_strategy.services.czsc_trend_support import _json
     bars=_raw(190,varied=True);dates=bars.date.dt.strftime('%Y-%m-%d').tolist()
     prefix=build_native_evidence(bars.iloc[:151],market_dates=dates[:151],capture_state=True)
     legacy=copy.deepcopy(prefix['incremental_state']);legacy['format']='native_evidence_state_v1'
-    legacy.pop('wyckoff');legacy.pop('wyckoff_features');legacy.pop('state_sha256')
+    legacy.pop('wyckoff');legacy.pop('wyckoff_features');legacy.pop('ict');legacy.pop('state_sha256')
+    # A historical v1/v2 state carries the original JSON-record prefix hash.
+    legacy['raw_prefix_hash']=stable_hash(_json(_validate_input(bars.iloc[:151]).to_dict('records')))
     legacy['state_sha256']=stable_hash(legacy)
     resumed=build_native_evidence(bars,market_dates=dates,incremental_state=legacy,capture_state=True)
     full=build_native_evidence(bars,market_dates=dates)

@@ -42,7 +42,7 @@ def test_preview_does_not_compute_or_publish_and_limits_are_checked(setup,tmp_pa
     assert state['status']=='planned' and len(state['rows'])==7
     assert all('identity' not in row and row['source_identity_sha256'] for row in state['rows'])
     with pytest.raises(ValueError,match='exists'):bulk.preview_bulk(**options,checkpoint=path)
-    for field,value in [('cpu_workers',13),('batch_size',101)]:
+    for field,value in [('cpu_workers',17),('batch_size',101)]:
         with pytest.raises(ValueError):bulk.preview_bulk(**options,checkpoint=tmp_path/'bad.json',**{field:value})
 
 
@@ -308,7 +308,7 @@ def test_invalid_capacity_override_does_not_start_or_change_global_defaults(setu
     assert options['store'].quota_bytes==before and calls==[]
 
 
-@pytest.mark.parametrize('workers',[0,-1,13,True,1.5,'12'])
+@pytest.mark.parametrize('workers',[0,-1,17,True,1.5,'12'])
 def test_invalid_worker_override_does_not_compute_or_mutate_checkpoint(setup,tmp_path,workers):
     options,path,state,calls,_,_,_=setup;before=path.read_bytes()
     with pytest.raises(ValueError,match='cpu_workers'):
@@ -318,7 +318,7 @@ def test_invalid_worker_override_does_not_compute_or_mutate_checkpoint(setup,tmp
     assert calls==[] and path.read_bytes()==before
 
 
-@pytest.mark.parametrize('workers',['0','-1','13','1.5','True'])
+@pytest.mark.parametrize('workers',['0','-1','17','1.5','True'])
 @pytest.mark.parametrize('action',['preview','execute'])
 def test_cli_rejects_invalid_worker_count_before_opening_cache(monkeypatch,tmp_path,workers,action):
     from my_strategy.scripts.fill_board_native import main

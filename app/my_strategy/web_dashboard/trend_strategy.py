@@ -13,10 +13,7 @@ from my_strategy.services.reference_runtime import REFERENCE_FAMILY as STRATEGY_
 def prepare_observed_data(symbol, end, dates, db_path=None):
     """Prepare causal current inputs from local raw observations and verified sessions."""
     from my_strategy.adapters.czsc_adapter import load_bars
-    from my_strategy.services.czsc_market_features import build_features
-    from my_strategy.services.czsc_market_profiles import bind_feature_profile, prepare_structure_inputs
-    from my_strategy.services.czsc_price_volume_features import prepare_wyckoff_inputs
-    from my_strategy.services.czsc_trend_support import _calendar_quality
+    from my_strategy.services.native_pack_cache import get_or_build_features
     raw = load_bars(symbol, end=end, as_of=end, db_path=db_path)
     # Training and live references share the same historical daily liquidity
     # population; current membership never backfills a historical window.
@@ -25,13 +22,46 @@ def prepare_observed_data(symbol, end, dates, db_path=None):
     observed_days = raw.date.astype(str).str[:10]
     for column in liquidity:
         raw[column] = observed_days.map(liquidity[column]).to_numpy()
-    features = bind_feature_profile(_calendar_quality(build_features(raw), raw, dates), "ma_trend")
-    features = prepare_wyckoff_inputs(prepare_structure_inputs(features), raw=raw, config={"market_dates": dates})
+    # The feature frame is a deterministic function of the augmented raw frame,
+    # the verified calendar and the feature code; analysis and scan workers
+    # share one store instead of rebuilding structure features per request.
+    features, _features_origin = get_or_build_features(raw, dates, "ma_trend",
+        lambda frame, resume_state=None: _build_prepared_features(frame, dates, resume_state))
     for column in raw:
         if column not in features:
             features[column] = raw[column].to_numpy(copy=True)
     return {"symbol": symbol, "raw": raw, "features": features,
             "data_end": str(raw.date.iloc[-1])[:10], "data_version": raw.attrs["data_version"]}
+
+
+def _build_prepared_features(raw, dates, resume_state=None):
+    """Build the prepared feature frame, optionally resumed from a stored prefix.
+
+    A fresh build advances build_features over every row; a resumed build
+    restores the captured session/bookkeeping, advances only the appended rows
+    and stitches the delta onto the stored prefix frame, then reruns the cheap
+    deterministic post-pipeline (calendar quality, profile, structure, wyckoff)
+    over the stitched frame — those steps are whole-frame vectorized functions
+    (~0.2s total) whose outputs depend only on frame content. Post-build columns
+    are dropped before stitching so every added column is rebuilt with the same
+    dtypes and order as a full build. Returns (prepared, features_state).
+    """
+    import pandas as pd
+    from my_strategy.services.czsc_market_features import build_features
+    from my_strategy.services.czsc_market_profiles import bind_feature_profile, prepare_structure_inputs
+    from my_strategy.services.czsc_price_volume_features import prepare_wyckoff_inputs
+    from my_strategy.services.czsc_trend_support import _calendar_quality
+    if resume_state is None:
+        built, state = build_features(raw, capture_state=True)
+        framed = prepare_structure_inputs(bind_feature_profile(_calendar_quality(built, raw, dates), "ma_trend"))
+        return prepare_wyckoff_inputs(framed, raw=raw, config={"market_dates": dates}), state
+    delta, state = build_features(raw, resume_state=resume_state["features_state"], capture_state=True)
+    prefix = resume_state["prepared"]
+    drop = [column for column in prefix.columns if column not in delta.columns]
+    stitched = pd.concat([prefix.drop(columns=drop), delta])
+    stitched.attrs = dict(delta.attrs)
+    framed = prepare_structure_inputs(bind_feature_profile(_calendar_quality(stitched, raw, dates), "ma_trend"))
+    return prepare_wyckoff_inputs(framed, raw=raw, config={"market_dates": dates}), state
 
 
 def _source_vintage(symbol, dates, *, db_path=None, vintage_end=None):
@@ -49,12 +79,39 @@ def _source_vintage(symbol, dates, *, db_path=None, vintage_end=None):
     return item, context, end
 
 
+def _advance_chart_payload(frame, settings, resume_state=None):
+    """Per-day chart advance, optionally resumed from an explicit chart state.
+
+    The unfiltered payload serves every start; it is recomputed wholesale from
+    the (restored or fresh) session, so a resumed build stays a complete
+    payload. Returns the payload and the new dump_chart_session state.
+    """
+    from my_strategy.services.czsc_analysis import CzscSession
+    from my_strategy.services.czsc_incremental_state import dump_chart_session, restore_chart_session
+    if resume_state:
+        session = restore_chart_session(resume_state)
+        start = int(resume_state["rows"])
+        if not 0 < start < len(frame):
+            raise ValueError("图表续建必须追加观测行情")
+    else:
+        session = CzscSession(str(frame.iloc[0].symbol), settings, len(frame), create_position=False)
+        start = 0
+    for row in frame.iloc[start:].itertuples(index=False):
+        session.advance_structure(row)
+    payload = session.payload(None)
+    # State export is an optimization hint, never a correctness requirement:
+    # non-CzscSession stand-ins (tests) simply store a bare payload.
+    state = dump_chart_session(session) if hasattr(session, "collect_confirmations") else None
+    return payload, state
+
+
 def _reference_structure(raw, *, start, decision_date, config=None, reference_schema=None):
     """Use the existing native chart generator without creating Position state."""
     import pandas as pd
     import hashlib
     from my_strategy.adapters.czsc_adapter import legacy_fuyao_source
-    from my_strategy.services.czsc_analysis import CzscSession, strategy_config, _day
+    from my_strategy.services.czsc_analysis import filter_chart_payload, strategy_config, _day
+    from my_strategy.services.native_pack_cache import get_or_build_chart
     settings = strategy_config(config)
     frame = raw[pd.to_datetime(raw.date).dt.strftime("%Y-%m-%d") <= decision_date].copy()
     if frame.empty:
@@ -67,9 +124,14 @@ def _reference_structure(raw, *, start, decision_date, config=None, reference_sc
     lower = pd.Timestamp(start).date().isoformat() if start else None
     if lower and lower > _day(frame.iloc[-1].date):
         raise ValueError("起始日期晚于可用行情截止日")
-    session = CzscSession(str(frame.iloc[0].symbol), settings, len(frame), create_position=False)
-    for row in frame.itertuples(index=False):
-        session.advance_structure(row)
+    # The session advance + payload is deterministic in (frame, settings, code);
+    # one cached unfiltered payload serves every requested chart start because
+    # payload(start) only clips display rows whose values are start-independent.
+    # Day-append misses resume from the newest verified chart state instead of
+    # re-advancing the full history.
+    full_payload, _chart_origin = get_or_build_chart(frame, settings,
+        lambda frame, resume_state=None: _advance_chart_payload(frame, settings, resume_state))
+    frequencies = filter_chart_payload(full_payload, lower)
     end = _day(frame.iloc[-1].date)
     return {"symbol": str(frame.iloc[0].symbol), "data_end": end, "as_of": decision_date,
         "analysis_mode": "reference", "reference_only": True, "account_scope": "none",
@@ -79,7 +141,7 @@ def _reference_structure(raw, *, start, decision_date, config=None, reference_sc
         "data_range": {"start": _day(frame.iloc[0].date), "end": end, "bars": len(frame)},
         "price_basis": frame.attrs["price_basis"], "input_quality": {key: frame.attrs[key] for key in
             ("legacy_fuyao_bars", "unverified_trade_price_bars")},
-        "frequencies": session.payload(lower), "events": [],
+        "frequencies": frequencies, "events": [],
         "warnings": ["周/月线在下一周期首次观测后才确认闭合，尚未闭合的末桶不用于规则。",
             "包含旧fuyao来源，复权口径未核验；保留原bar作为结构参考。" if legacy else "使用未复权价格；除权除息跳空会影响结构。",
             f"未核验真实交易价格的bar：{frame.attrs['unverified_trade_price_bars']}。",
@@ -136,6 +198,13 @@ def analyze_trend_consensus(*, symbol, start="2026-01-01", end=None, as_of=None,
     return _json(out)
 
 
+def _stock_worker_hot_memo_off():
+    """Scan workers read each pack once per process; a resident hot memo would
+    only hold memory across the pool, so they disable the layer."""
+    import os
+    os.environ["KHQUANT_NATIVE_PACK_HOT_ENTRIES"] = "0"
+
+
 def _stock_worker(payload):
     from threadpoolctl import threadpool_limits
     from my_strategy.services.czsc_trend_runtime import reference_overlay
@@ -152,9 +221,10 @@ def _stock_worker(payload):
         raise ValueError(f"行情缺少扫描日 {end}，标的最后日期为 {last_observed}")
     prepare_only = values.pop("_prepare_only", False)
     if prepare_only:
-        from my_strategy.services.czsc_native_evidence import build_native_evidence
+        from my_strategy.services.native_pack_cache import get_or_build_native
         frame = item["features"][item["features"].date.astype(str).str[:10] <= end].reset_index(drop=True)
-        return symbol, item, source_context, build_native_evidence(frame, market_dates=dates)
+        pack, _native_origin = get_or_build_native(frame, dates)
+        return symbol, item, source_context, pack
     overlay = reference_overlay(item["features"], dates, as_of=end, source_context_hash=source_context, **values)
     return symbol, item, overlay
 
@@ -208,7 +278,8 @@ def _batch(symbols, end, dates, params, workers, *, progress=None, check_cancel=
             if report_progress:
                 report_progress("多源参考分析", done, len(payloads), failed)
         return
-    pool = ProcessPoolExecutor(max_workers=int(workers), mp_context=multiprocessing.get_context("spawn"))
+    pool = ProcessPoolExecutor(max_workers=int(workers), mp_context=multiprocessing.get_context("spawn"),
+                               initializer=_stock_worker_hot_memo_off)
     queued = iter(payloads)
     futures = {}
     try:
@@ -246,21 +317,34 @@ def _batch(symbols, end, dates, params, workers, *, progress=None, check_cancel=
 
 
 def scan_trend_consensus(*, symbols=None, start="2026-01-01", end=None, model_run_id=None, model_fold=None,
-                         usage_mode="historical", calendar_run_id=None, device="auto", cpu_workers=4,
+                         usage_mode="historical", calendar_run_id=None, device="auto", cpu_workers=None,
                          consensus_config=None, progress=None, check_cancel=None, run_callback=None,
                          analysis_mode="reference", structure_only=False, **unused):
     if usage_mode not in {"historical", "forward"}:
         raise ValueError("旧生产用途已退役；当前模型仅用于历史或当前时点研究")
     if analysis_mode != "reference":
         raise ValueError("扫描入口只提供B/S与仓位参考判断")
-    from my_strategy.adapters.czsc_adapter import latest_market_date, list_symbols
+    import os
+    if cpu_workers is None:
+        # Scale to the host: workers are single-threaded; reserve cores for the
+        # parent (batched GPU inference) and the OS. Worker count never changes
+        # results — each stock is prepared by exactly one deterministic worker.
+        cpu_workers = min(12, max(1, (os.cpu_count() or 2) - 4))
+    if isinstance(cpu_workers, bool) or int(cpu_workers) != cpu_workers or not 1 <= int(cpu_workers) <= 24:
+        raise ValueError("CPU 准备进程数必须是 1-24 的整数")
+    cpu_workers = int(cpu_workers)
+    from my_strategy.adapters.czsc_adapter import covered_market_date, list_symbols
     from my_strategy.services.czsc_trend_support import _json, _save
     from my_strategy.storage.czsc_results import ResultStore
     from my_strategy.services.czsc_trend_support import _calendar
     from my_strategy.services.czsc_trend_runtime import load_reference_model_run
     from my_strategy.services.czsc_market_history import MarketHistoryBuilder, load_classification
     from my_strategy.storage.czsc_market_history import MarketHistoryStore
-    target = latest_market_date(end)
+    # The scan target must be a day the whole market actually covers: a
+    # single-stock update lifts MAX(date) and would otherwise fail every
+    # remaining stock with "行情缺少扫描日".
+    coverage_info = covered_market_date(end)
+    target = (coverage_info or {}).get("date")
     if not target:
         raise ValueError("截止日之前没有本地行情")
     dates, calendar_id = _calendar(calendar_run_id)
@@ -316,6 +400,7 @@ def scan_trend_consensus(*, symbols=None, start="2026-01-01", end=None, model_ru
     out = _json({"run_id": context.run_id, "run_context": context.to_dict(), "strategy_version": STRATEGY_ID,
         "display_name": DISPLAY_NAME, "model_family": "current", "model_run_id": root.name if root else None,
         "data_end": target, "data_range": {"start": start, "end": target, "requested_end": end},
+        "data_coverage": coverage_info,
         "rows": rows, "failed": failed, "failures": failed, "publication_allowed": False,
         "model_gate": (report or {}).get("predictive_gate", (report or {}).get("model_gate", {"passed": False})),
         "coverage": {"requested": len(selected), "successful": len(rows), "success": len(rows), "failed": len(failed)},
@@ -324,6 +409,10 @@ def scan_trend_consensus(*, symbols=None, start="2026-01-01", end=None, model_ru
         "models_enabled": not structure_only, "structure_only": bool(structure_only)})
     from my_strategy.services.czsc_trend_runtime import REFERENCE_PRICING_ASSUMPTIONS
     out["pricing_assumptions"] = dict(REFERENCE_PRICING_ASSUMPTIONS)
+    if coverage_info and coverage_info.get("clamped"):
+        out["coverage_note"] = (f"请求截止日对应的最新本地行情日 {coverage_info['requested_latest']} "
+            f"全市场仅 {coverage_info.get('requested_symbols')} 只覆盖，本次按最后完整覆盖日 {target}"
+            f"（{coverage_info.get('symbols')} 只）计算；补齐全市场行情后可扫描最新日。")
     out["consensus_config"] = effective_consensus or consensus_config
     out["calendar_run_id"] = calendar_id
     out["market_history"] = history.finish()

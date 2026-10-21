@@ -29,6 +29,8 @@ if not defined PYTHON_EXE (
 %PYTHON_EXE% %PYTHON_ARGS% --version
 
 cd /d "%~dp0"
+rem Windows GBK locale: force UTF-8 file I/O for installer and venv subprocesses
+set "PYTHONUTF8=1"
 %PYTHON_EXE% %PYTHON_ARGS% install.py %*
 
 if errorlevel 1 (

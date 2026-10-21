@@ -136,7 +136,7 @@ def test_terminal_task_and_persisted_scan_keep_the_actual_failed_denominator(tmp
     store = czsc_results.ResultStore(tmp_path / "results.db", tmp_path / "runs")
     context = SimpleNamespace(run_id="scan-failures", to_dict=lambda: {"run_id": "scan-failures"},
         subdir=lambda name: tmp_path / "runs/scan-failures" / name)
-    monkeypatch.setattr(czsc_adapter, "latest_market_date", lambda end=None: END)
+    monkeypatch.setattr(czsc_adapter, "latest_market_date", lambda end=None, **_kw: END)
     monkeypatch.setattr(czsc_adapter, "list_symbols", lambda: [{"symbol": s} for s in symbols])
     monkeypatch.setattr(czsc_trend_support, "_calendar", lambda _: ([END], "calendar"))
     monkeypatch.setattr(czsc_results, "ResultStore", lambda: store)
