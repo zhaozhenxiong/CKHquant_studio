@@ -1,0 +1,114 @@
+version: 2
+name: khquant-unified-storage-contract
+
+# This contract describes ownership and migration boundaries.  It does not
+# switch runtime reads/writes; KHQUANT_STORAGE_MODE remains db|dual|file.
+runtime:
+  default_mode: db
+  parallel_migration_enabled: false
+
+locations:
+  raw_market:
+    path: my_strategy/data/raw/khquant_raw.db
+    role: canonical_raw_source
+    format: sqlite
+    writable_by: [data-agent]
+    retention: protected
+  processed_warehouse:
+    path: my_strategy/data/processed/warehouse/khquant.db
+    role: canonical_processed_index
+    format: sqlite
+    writable_by: [backtest-agent, ml-agent, storage-agent]
+    retention: protected_until_migration_cutover
+  screen_cache:
+    path: my_strategy/data/processed/ai_agent_screen/ai_agent_screen.db
+    role: serving_cache_and_legacy_compatibility
+    format: sqlite
+    writable_by: [orchestrator, backtest-agent]
+    retention: bounded_cache
+  artifact_runs:
+    path: my_strategy/artifacts/runs
+    role: immutable_run_artifacts
+    format: files
+    writable_by: [all-agents]
+    retention: archive_by_run
+  cold_archive:
+    path: my_strategy/data/processed/archive
+    role: immutable_detail_archive
+    format: partitioned_parquet
+    writable_by: [storage-agent]
+    retention: append_only
+
+recovery_archives: []
+
+parallel_migration:
+  stage_root: my_strategy/data/processed/storage_v2
+  workspace_root: my_strategy/artifacts/runs
+  targets:
+    warehouse_stage: warehouse/khquant_v2.db
+    screen_cache_stage: screen_cache/ai_agent_screen_v2.db
+    detail_archive_stage: archive_partitions
+    artifact_stage: artifact_files
+
+retention_classes:
+  canonical_raw: retain_online
+  canonical_index: retain_online
+  serving_cache: retain_recent_only
+  run_detail: archive_by_run_and_date
+  training_experience: archive_by_source_run
+  artifact_blob: externalize_content_addressed
+
+table_contracts:
+  artifact_blobs:
+    owner: processed_warehouse
+    class: artifact_blob
+    target: artifact_stage
+    rule: keep_metadata_in_sqlite_move_payload_to_content_addressed_files
+  agent_signal_records:
+    owner: processed_warehouse
+    class: run_detail
+    target: detail_archive_stage
+    rule: warehouse_is_authoritative_screen_is_bounded_cache
+  backtest_daily_ledger:
+    owner: processed_warehouse
+    class: run_detail
+    target: detail_archive_stage
+    rule: archive_by_run_and_date_keep_recent_online
+  stock_daily_results:
+    owner: screen_cache
+    class: serving_cache
+    target: screen_cache_stage
+    rule: keep_recent_cache_only_do_not_create_second_durable_copy
+  stock_trade_records:
+    owner: processed_warehouse
+    class: run_detail
+    target: detail_archive_stage
+    rule: warehouse_is_authoritative_screen_is_bounded_cache
+  rl_experiences:
+    owner: screen_cache
+    class: training_experience
+    target: detail_archive_stage
+    rule: retain_active_source_run_archive_completed_source_runs
+  factor_snapshots:
+    owner: processed_warehouse
+    class: run_detail
+    target: detail_archive_stage
+    rule: archive_by_factor_version_and_date
+  model_feature_snapshots:
+    owner: processed_warehouse
+    class: run_detail
+    target: detail_archive_stage
+    rule: archive_by_feature_version_and_date
+  run_output_references:
+    owner: processed_warehouse
+    class: authoritative_reference
+    target: processed_warehouse
+    rule: one_authority_per_run_scope_and_output_type_other_modules_reference_run_id_and_artifact_id
+
+cutover_guards:
+  - source_row_counts_and_logical_key_counts_match
+  - partition_hashes_match
+  - run_context_and_model_lineage_match
+  - restore_test_passes
+  - no_future_data_or_label_leakage
+  - explicit_operator_approval_required

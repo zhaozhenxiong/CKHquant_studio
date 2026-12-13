@@ -1,0 +1,58 @@
+version: 1
+name: khquant-local-archive-policy
+archive_root: my_strategy/data/archive
+
+principles:
+  - Raw market data is source-of-truth input and is never archived or deleted by retention jobs.
+  - The unified warehouse is the query source of record; snapshot it before destructive SQL retention.
+  - File artifacts can be compressed after newer run artifacts and database lineage are confirmed.
+  - Deletion is a second explicit step after archive creation and zip integrity verification.
+
+protected_paths:
+  - my_strategy/data/raw/
+  - my_strategy/data/metadata/
+  - my_strategy/data/processed/warehouse/khquant.db
+  - my_strategy/data/processed/model_registry/
+  - my_strategy/data/processed/rl/best_rl_model.json
+  - my_strategy/data/processed/model_registry/best_models.json
+  - my_strategy/data/processed/model_registry/best_fusion_policy.json
+
+archive_targets:
+  artifact_runs:
+    path: my_strategy/artifacts/runs/
+    keep_latest_by_mtime: 5
+    archive_older_to: my_strategy/data/archive/artifact_runs/
+    delete_after_archive: manual_flag_only
+  legacy_results:
+    path: results/
+    keep_live_copy: true
+    archive_to: my_strategy/data/archive/legacy_results/
+    delete_after_archive: manual_flag_only
+  legacy_duplicate_processed_roots:
+    paths:
+      - my_strategy/data/processed/ai_agent_backtest/
+      - my_strategy/data/processed/ai_agent_screen_auto/
+      - my_strategy/data/processed/ai_agent_screen_100b/
+      - my_strategy/data/processed/strategy_screen/
+    archive_to: my_strategy/data/archive/legacy_processed/
+    delete_after_archive: manual_flag_only
+  model_compare_runs:
+    path: my_strategy/data/processed/ai_agent_screen/model_compare/
+    keep_latest_by_mtime: 0
+    archive_older_to: my_strategy/data/archive/model_compare/
+    delete_after_archive: manual_flag_only
+
+sql_retention:
+  ai_agent_screen_db: my_strategy/data/processed/ai_agent_screen/ai_agent_screen.db
+  before_cleanup_snapshot: required
+  cleanup_command: python .\my_strategy\maintenance.py --execute --delete-files --delete-models --vacuum
+  default_keep_detail_runs: 1
+  default_keep_summary_runs: 10
+  default_keep_rl_experience_runs: 1
+
+commands:
+  preview: python .\my_strategy\scripts\archive_data_retention.py
+  create_archives: python .\my_strategy\scripts\archive_data_retention.py --execute --include-results
+  create_db_snapshots: python .\my_strategy\scripts\archive_data_retention.py --execute --snapshot-dbs
+  archive_and_delete_old_runs: python .\my_strategy\scripts\archive_data_retention.py --execute --delete-after-archive
+  archive_specific_run: python .\my_strategy\scripts\archive_data_retention.py --include-artifact-run <run_id>

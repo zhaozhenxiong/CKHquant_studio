@@ -1,0 +1,17 @@
+/.venv*/
+/build/
+/dist/
+/*.egg-info/
+/my_strategy/artifacts/
+/my_strategy/data/
+/my_strategy/knowledge_base*/
+/results/
+*.sqlite*
+*.db*
+*.parquet
+*.pkl
+*.pt
+*.pth
+*.joblib
+__pycache__/
+.pytest_cache/

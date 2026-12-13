@@ -1,0 +1,9 @@
+version: 1
+name: khquant-backup-policy
+
+# Backups are opt-in.  The backup command refuses to copy anything until this
+# flag is changed to true and the command is also given --execute.
+raw_backup_enabled: false
+backup_root: my_strategy/data/raw/backups
+retention: manual_review_only
+automatic_deletion: false

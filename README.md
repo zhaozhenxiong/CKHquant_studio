@@ -1,3 +1,27 @@
+# KHQuant Studio v2.0.0
+
+[下载 v2.0.0](https://github.com/zhaozhenxiong/CKHquant_studio/releases/tag/v2.0.0) · [工作台源码](studio/) · [安装与数据接入](studio/INSTALL_NATIVE.md) · [发行说明](studio/RELEASE_NOTES.md) · [验证记录](studio/RELEASE_VALIDATION.md)
+
+当前版提供 KNN、多模态和历史案例 RAG 的联合研究、四批轮动与调仓成本比较、策略回测与可视化账本，以及市场和个股工作台。发行包不含私有行情、模型、账户和历史运行数据。
+
+## 安装 v2.0.0
+
+下载独立的 **KHQuant-2.0.0.zip** 并解压到新目录。若使用本仓库，先进入 **`studio/`**。在有 `pyproject.toml` 的 v2 目录打开 PowerShell，使用 Python 3.12 执行以下命令。
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install .
+.\.venv\Scripts\khquant-studio.exe demo
+```
+
+在浏览器打开 [只读演示](http://127.0.0.1:8126/)。演示使用合成行情和模拟日历。真实数据配置和 8124 的启动方法见 [安装指南](studio/INSTALL_NATIVE.md)。
+
+**版本隔离**　仓库根目录的原有安装脚本和 `app/` 继续用于 [v1.1.0](https://github.com/zhaozhenxiong/CKHquant_studio/releases/tag/v1.1.0)。两版都使用 `my_strategy`，请分开安装和保存数据。
+
+---
+
+## 以下为旧版 v1.1.0 使用说明
+
 # KHQuant · 结构、预测与持仓研究
 
 **v1.1.0** 提供结构与量价分析、本地 Kronos 预测、均线 MLP 与同输入 L2 对照、有界全市场扫描和独立持仓模拟。源码和发行资产见 [CKHquant_studio](https://github.com/zhaozhenxiong/CKHquant_studio)。公开包不含行情、模型权重、个人账户或私有审计。

@@ -1,0 +1,23 @@
+version: 1
+name: khquant-storage-growth-monitor
+output_root: my_strategy/data/processed/storage_monitor
+auto_delete: false
+collect_dbstat: true
+
+# Alerts only: no table, database, or artifact is deleted by this monitor.
+thresholds:
+  database_growth_bytes_per_day: 2147483648
+  table_growth_bytes_per_day: 1073741824
+  duplicate_key_rows: 0
+  retained_detail_runs: 5
+
+databases:
+  raw:
+    path: my_strategy/data/raw/khquant_raw.db
+    retention_class: canonical_raw
+  warehouse:
+    path: my_strategy/data/processed/warehouse/khquant.db
+    retention_class: canonical_processed
+  screen_cache:
+    path: my_strategy/data/processed/ai_agent_screen/ai_agent_screen.db
+    retention_class: bounded_cache

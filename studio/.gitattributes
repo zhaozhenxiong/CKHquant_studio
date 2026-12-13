@@ -1,0 +1,2 @@
+* text=auto eol=lf
+my_strategy/research_workbench/web/vendor/* -text -whitespace

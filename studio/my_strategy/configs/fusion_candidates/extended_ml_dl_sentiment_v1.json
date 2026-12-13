@@ -1,0 +1,30 @@
+{
+  "policy": {
+    "enabled": true,
+    "activation": "tanh",
+    "temperature": 2.599,
+    "buy_probability": 0.586,
+    "hold_probability": 0.524,
+    "sell_probability": 0.626,
+    "high_probability": 0.701,
+    "max_probability": 0.847,
+    "min_ml_score": -0.071,
+    "min_prob_score": -0.093,
+    "blocked_markov_states": ["bear", "bear_high_vol"],
+    "use_confidence": false,
+    "weights": {
+      "trend": 0.165021,
+      "reversal": 0.110014,
+      "volume": 0.091679,
+      "ml": 0.175393,
+      "dl": 0.212918,
+      "prob": 0.144975,
+      "sentiment": 0.100000
+    }
+  },
+  "metadata": {
+    "status": "candidate_only",
+    "purpose": "walk_forward_starting_policy",
+    "note": "RL remains a post-fusion position-sizing overlay and is not a score weight."
+  }
+}
