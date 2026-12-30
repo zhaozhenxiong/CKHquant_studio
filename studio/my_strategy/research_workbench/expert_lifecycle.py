@@ -4,16 +4,23 @@ from __future__ import annotations
 
 from dataclasses import asdict, replace
 import logging
+from math import isfinite
 from pathlib import Path
 import sqlite3
+from typing import TYPE_CHECKING
 
 from my_strategy.core.run_context import stable_hash
 from my_strategy.model_registry import strategy_lifecycle as lifecycle
 from my_strategy.model_registry.registry import ModelRegistry
 from . import expert_replay, latent_api
 
+if TYPE_CHECKING:
+    from .production_backtest import Archive
+
 
 LOG = logging.getLogger(__name__)
+_PREFLIGHT_ERRORS = (OSError, ValueError, KeyError, TypeError, RuntimeError, AssertionError,
+                     sqlite3.Error, latent_api.RouteError)
 
 
 def _refresh_market_views(selection: str) -> dict:
@@ -78,8 +85,18 @@ def _source_bundle(source: dict) -> tuple[list[dict], bool, str]:
     return artifacts, "rag_latest_label_end" in rag, version
 
 
+def development_basis(record: dict) -> dict:
+    """Identify development results that may be compared without a fresh paired replay."""
+    return {
+        "universe": record["universe_sha256"], "windows": record["development"]["windows"],
+        "cost": record["comparison_cost"], "cash": record["initial_cash"],
+        "expense_model": record["expense_model"], "execution": record["execution_evidence"],
+        "market": record["standard"]["market_sources"],
+    }
+
+
 def register_round(round_id: str, registry: ModelRegistry | None = None, *, select_research: bool = True) -> dict:
-    """Register all five frozen development choices without promoting production."""
+    """Register frozen development choices without promoting production."""
     from . import expert_full_rag_round as rounds
     from . import expert_full_rag_study as study
     from .expert_lifecycle_checks import development_checks
@@ -87,12 +104,7 @@ def register_round(round_id: str, registry: ModelRegistry | None = None, *, sele
     record = rounds.load(round_id)
     root = latent_api._run_folder(round_id)
     evidence = _artifact(root / rounds.REPORT)
-    comparison = {
-        "universe": record["universe_sha256"], "windows": record["development"]["windows"],
-        "cost": record["comparison_cost"], "cash": record["initial_cash"],
-        "expense_model": record["expense_model"], "execution": record["execution_evidence"],
-        "market": record["standard"]["market_sources"],
-    }
+    comparison = development_basis(record)
     comparison_id = stable_hash(comparison)
     packages = []
     previous = lifecycle.resolve("research_best", registry)
@@ -133,6 +145,8 @@ def register_round(round_id: str, registry: ModelRegistry | None = None, *, sele
             "coverage": {"start": min(row["start"] for row in record["development"]["windows"].values()),
                          "end": max(row["end"] for row in record["development"]["windows"].values())},
         }
+        if "selection_policy" in record:
+            manifest["selection_policy"] = record["selection_policy"]
         if rounds.rotation_options(candidate):
             from .v2_rotation_candidate import LABEL
             manifest["label"] = LABEL
@@ -216,16 +230,33 @@ def resolve_package_backtest(package_id: str, registry: ModelRegistry | None = N
 
 
 def _backtest(chosen: dict, registry: ModelRegistry | None) -> dict:
-    from . import production_backtest as backtest
     from my_strategy.model_registry.registry import default_registry
 
     registry = registry or default_registry()
     selection = chosen.get("channel", "pinned")
     manifest = chosen["manifest"]
-    ref = manifest["model_ref"]
     if manifest.get("legacy_release") and manifest["kind"] not in {"expert_full_rag", "rag_expert_fusion_120", "archived_rag"}:
         return {**manifest["legacy_release"], "kind": "expert", "package_id": chosen["package_id"],
                 "lifecycle_revision": chosen.get("revision"), "selection": selection}
+    archive = _verified_archive(manifest, registry)
+    # Pinned evidence must remain accessible when a damaged current release needs recovery.
+    production = lifecycle.resolve("production", registry) if selection != "pinned" else None
+    is_production = production is not None and production["package_id"] == chosen["package_id"]
+    return {**archive.metadata, "package_id": chosen["package_id"], "lifecycle_revision": chosen.get("revision"),
+            "status": "approved" if is_production else "candidate",
+            "selection": selection, "evidence_level": manifest.get("evidence_level"),
+            "publication_evidence_level": production.get("evidence_level") if is_production else None,
+            "production_model": ({"model_id": production["package_id"], "label": production["label"]}
+                                 if production else None)}
+
+
+def _verified_archive(manifest: dict, registry: ModelRegistry | None = None) -> Archive:
+    """Verify a registry manifest's replay once, keeping the archive local to this request."""
+    from . import production_backtest as backtest
+    from my_strategy.model_registry.registry import default_registry
+
+    registry = registry or default_registry()
+    ref = manifest["model_ref"]
     try:
         archive = backtest._pinned(ref, registry)
     except (ValueError, latent_api.RouteError) as error:
@@ -257,14 +288,42 @@ def _backtest(chosen: dict, registry: ModelRegistry | None) -> dict:
                 raise latent_api.RouteError(503, "lifecycle_confirmation_unverified", "确认回放的封存证据无法核验。") from error
     if archive is None:
         raise latent_api.RouteError(409, "lifecycle_replay_pending", "此策略版本的历史回放尚未准备完成。")
-    production = lifecycle.resolve("production", registry)
-    is_production = production is not None and production["package_id"] == chosen["package_id"]
-    return {**archive.metadata, "package_id": chosen["package_id"], "lifecycle_revision": chosen.get("revision"),
-            "status": "approved" if is_production else "candidate",
-            "selection": selection, "evidence_level": manifest.get("evidence_level"),
-            "publication_evidence_level": production.get("evidence_level") if is_production else None,
-            "production_model": ({"model_id": production["package_id"], "label": production["label"]}
-                                 if production else None)}
+    return archive
+
+
+def _preflight(package_id: str, current: dict, *, minimum_day: str | None = None,
+               rollback_origin: dict | None = None) -> dict:
+    """Prepare at the latest verified close, including a delayed resume after a pause."""
+    from . import production_preflight
+
+    prepared = production_preflight.prepare(package_id, expected_package_id=current["package_id"],
+                                            expected_revision=current["revision"],
+                                            **({"rollback_origin": rollback_origin} if rollback_origin else {}))
+    cost = prepared["switch_cost"]
+    outgoing = (prepared["previous_package_id"], prepared["previous_revision"])
+    if outgoing != (current["package_id"], current["revision"]) and (
+            not rollback_origin or any(prepared[k] != v for k, v in rollback_origin.items())):
+        raise ValueError("交接起点与当前生产版本不一致。")
+    if (prepared["package_id"] != package_id or not prepared["model_id"] or not prepared["ledger_run_id"]
+            or not prepared["previous_run_id"] or not prepared["day"]
+            or (minimum_day and prepared["day"] < minimum_day)
+            or type(cost) not in (float, int) or not isfinite(cost) or cost < 0):
+        raise ValueError("交接预检版本、账本、交易日或切换成本无效。")
+    return prepared
+
+
+def rollback_preflight(package_id: str, current: dict) -> dict:
+    """Keep the outgoing release in place until the predecessor can operate at this close."""
+    from . import production_preflight, direct_release
+
+    try:
+        prepared = _preflight(package_id, current, rollback_origin=lifecycle.rollback_origin(current, package_id))
+        production_preflight.validate(prepared)
+        if direct_release.enabled() and not direct_release._before_open(prepared["day"]):
+            raise ValueError("已到下一交易日开盘时间，须在本次日结完成后回滚。")
+        return prepared
+    except _PREFLIGHT_ERRORS as error:
+        raise ValueError(f"回滚预检未通过，保留当前版本。{error}") from error
 
 
 def publish_confirmation(round_id: str, *, enabled=True, registry: ModelRegistry | None = None) -> dict:
@@ -275,6 +334,8 @@ def publish_confirmation(round_id: str, *, enabled=True, registry: ModelRegistry
 
     production_registry = registry is None
     registry = registry or default_registry()
+    if committed := lifecycle.committed_publication(round_id, registry):
+        return committed
     registered = register_round(round_id, registry, select_research=False)
     winner = registered["candidates"][0]
     report = confirmation.verified_report(round_id)
@@ -287,7 +348,27 @@ def publish_confirmation(round_id: str, *, enabled=True, registry: ModelRegistry
     from .expert_lifecycle_checks import prospective_checks
     from .expert_full_rag_round import load
 
-    checks = prospective_checks(report, load(round_id))
+    record = load(round_id)
+    checks = prospective_checks(report, record)
+    if "selection_policy" in record:
+        from .expert_promotion_policy import assess
+
+        # The published estimate assumes a full rotation. Check the non-cost
+        # gates first and use the actual overlapping positions before activation.
+        comparison["promotion_gate"] = assess(report, 0.)
+    prepared = None
+    if (all(checks.get(key) is True for key in lifecycle.CHECKS)
+            and ("selection_policy" not in record or comparison.get("promotion_gate", {}).get("passed") is True)
+            and comparison["candidate_net_return"] > comparison["baseline_net_return"]):
+        if not (enabled() if callable(enabled) else enabled):
+            return {"state": "promotion_disabled", "reason": "独立确认已完成，恢复自动晋升后重新核验生产交接。"}
+        try:
+            prepared = _preflight(package_id, current, minimum_day=report["dates"][-1])
+            if "selection_policy" in record:
+                comparison["promotion_gate"] = assess(report, prepared["switch_cost"])
+        except _PREFLIGHT_ERRORS as error:
+            LOG.warning("Production preflight pending for %s: %s", round_id, error)
+            return {"state": "preflight_pending", "reason": f"生产交接暂未通过，保留现任。{error}"}
     evaluation = lifecycle.record_evaluation(package_id, {
         "schema": lifecycle.EVALUATION_SCHEMA, "package_id": package_id,
         "policy_version": lifecycle.POLICY, "compared_incumbent_id": current["package_id"],
@@ -296,23 +377,34 @@ def publish_confirmation(round_id: str, *, enabled=True, registry: ModelRegistry
                                       "incumbent": report["incumbent"], "cost": release.COMPARISON_COST}),
         "candidate_net_return": comparison["candidate_net_return"],
         "incumbent_net_return": comparison["baseline_net_return"], "checks": checks,
-        "report": _artifact(path), "comparison": comparison,
+        "report": _artifact(path), "comparison": comparison, "incumbent_revision": current["revision"],
+        **({"preflight": prepared} if prepared else {}),
     }, registry)
     # Preserve a compatible, immutable archive record; production selection is
     # owned exclusively by the package alias transaction below.
     release._register_prospective(registry, round_id, path, report, comparison, expert_replay._sha(path))
     with latent_api._submission():
+        if prepared:
+            from . import production_preflight
+
+            try:
+                production_preflight.validate(prepared)
+            except _PREFLIGHT_ERRORS as error:
+                return {"state": "preflight_pending", "reason": f"交接前输入变化，等待重新预检。{error}"}
         decision = lifecycle.activate(package_id, expected_package_id=current["package_id"],
             expected_revision=current["revision"], evaluation_id=evaluation["evaluation_id"],
             enabled=enabled() if callable(enabled) else enabled, registry=registry)
     if production_registry and decision.get("state") == "activated":
-        _refresh_market_views("production")
-    if decision["state"] in {"activated", "not_replaced"}:
+        decision["market_refresh"] = _refresh_market_views("production")
+    if decision["state"] in {"activated", "not_replaced", "evidence_incomplete"}:
         decision["comparison"] = {
             "compared_incumbent_id": current["package_id"], "start": report["dates"][0], "end": report["dates"][-1],
             "cost": release.COMPARISON_COST, "candidate_net_return": comparison["candidate_net_return"],
             "incumbent_net_return": comparison["baseline_net_return"],
+            **({"promotion_gate": comparison["promotion_gate"]} if "promotion_gate" in comparison else {}),
         }
+        if prepared:
+            decision["preflight"] = prepared
     return decision
 
 
@@ -387,10 +479,11 @@ def _version_clocks(package_id: str, manifest: dict) -> dict:
             if legacy.get("status") == "production_fallback" and legacy.get("as_of"):
                 clocks["replay_end"] = expert_joint_evolution.latest_evidence_day(legacy)
         elif manifest.get("kind") == "expert_full_rag":
-            archive = resolve_package_backtest(package_id)
+            verified = _verified_archive(manifest)
+            archive = verified.metadata
             if not archive or archive.get("round_id") != manifest.get("run_id"):
                 raise ValueError("策略包未关联到同一轮次的回放。")
-            config = production_backtest_run.configuration(archive["model_id"])
+            config = production_backtest_run.archive_configuration(verified)
             clocks.update(backtest_model_id=archive["model_id"], score_end=config["end"],
                           replay_end=config["end"], archive_end=archive["end"], label=archive["label"])
             coverage = config.get("coverage") or {}
@@ -401,6 +494,33 @@ def _version_clocks(package_id: str, manifest: dict) -> dict:
         LOG.warning("Replay coverage unavailable for %s: %s", package_id, error)
         clocks["coverage_reason"] = f"可回测日期待核验。{error}"
     return clocks
+
+
+def _account_clocks(model: dict) -> dict:
+    """Use only this exact edition's verified daily account and score receipt for live dates."""
+    from . import daily_report
+
+    result = {"account_end": None}
+    try:
+        latest = next((entry for entry in daily_report._catalog() if not entry.get("preview")), None)
+        if not latest:
+            return result
+        report = daily_report._load(latest)
+        account = report["accounts"]["production"]
+        if (account["status"] != "ready" or account["as_of"] != report["date"]
+                or (account["package_id"], account["lifecycle_revision"], account["model_id"]) != (
+                    model["package_id"], model["revision"], model["backtest_model_id"])):
+            return result
+        result["account_end"] = account["as_of"]
+        proof = report.get("review", {}).get("production", {}).get("evidence") or {}
+        if (model["manifest"].get("legacy_release") and proof.get("date") == account["as_of"]
+                and proof.get("ledger_run_id") == account["ledger_run_id"] and proof.get("sha256")
+                and (model.get("replay_end") or "") >= account["as_of"] > (model.get("score_end") or "")):
+            result["score_end"] = account["as_of"]
+    except _PREFLIGHT_ERRORS as error:
+        LOG.warning("Cannot verify published close clocks for %s: %s", model["package_id"], error)
+        result["account_warning"] = "生产账户或评分日期待核验。"
+    return result
 
 
 def _search_status(development: dict, manual_ids: list[str]) -> dict:
@@ -430,29 +550,35 @@ def _confirmation(round_state: dict, training: dict, production: dict | None = N
 
     result = {key: round_state.get(key) for key in (
         "round_id", "status", "first_session", "through", "next_session", "confirmation_sessions",
-        "observed_sessions", "selected", "search_summary", "calendar_warning", "missed_session",
+        "observed_sessions", "selected", "search_summary", "calendar_warning", "missed_session", "reason",
     )}
     release = round_state.get("release") or {}
     if release:
-        result["release"] = {key: release.get(key) for key in ("reason", "blockers", "comparison")}
+        result["release"] = {key: release.get(key) for key in (
+            "reason", "blockers", "comparison", "publication_id", "revision", "preflight",
+            "recovered", "superseded", "duplicate_of")}
         result["release"]["state"] = release.get("state") or release.get("decision")
-    if result["first_session"] and result["confirmation_sessions"] and result["status"] != "completed":
+    if result["first_session"] and result["confirmation_sessions"] and result["status"] not in {"completed", "invalidated"}:
         result["calendar_warning"] = expert_full_rag_confirmation.calendar_warning(round_state)
     development = {}
     if result["round_id"]:
         try:
             record = expert_full_rag_round.load(result["round_id"])
             development = record.get("development", {})
+            result["selection_policy"] = record.get("selection_policy")
+            result["quality"] = development.get("quality")
             incumbent = record["incumbent"]
             result["incumbent_id"] = incumbent.get("strategy_package_id") or incumbent["model_id"]
             result["incumbent_revision"] = incumbent.get("strategy_revision")
-            if production and incumbent.get("strategy_package_id") and result["status"] != "completed":
+            if production and incumbent.get("strategy_package_id") and (
+                    result["status"] != "completed" or release.get("state") in {"preflight_pending", "promotion_disabled"}):
                 result["incumbent_changed"] = (result["incumbent_id"], result["incumbent_revision"]) != (
                     production["package_id"], production["revision"])
             pair = {f"{key}_run_id": record[key]["source_run_id"] for key in ("standard", "trend")}
             result["source_pair"] = pair
             if (training.get("state") == "completed" and training.get("source_pair")
-                    and training["source_pair"] != pair and result["status"] in {"waiting", "collecting", "blocked"}):
+                    and training["source_pair"] != pair and (result["status"] in {"waiting", "collecting", "blocked"}
+                    or release.get("state") in {"preflight_pending", "promotion_disabled"})):
                 result["queued_source_pair"] = training["source_pair"]
         except (OSError, ValueError, KeyError, TypeError, latent_api.RouteError) as error:
             result["source_warning"] = f"本轮冻结来源待核验。{error}"
@@ -468,13 +594,16 @@ def _confirmation(round_state: dict, training: dict, production: dict | None = N
 
 def context() -> dict:
     """Read one model identity and distinct data clocks for all workbench pages."""
-    from . import expert_joint_evolution, training_snapshot, expert_retraining
+    from . import expert_joint_evolution, training_snapshot, expert_retraining, direct_release, daily_report
     from .cli import _market
 
     result = lifecycle.context()
     production = result.get("production")
     state = expert_joint_evolution._state()
+    direct_enabled = direct_release.enabled()
     round_state = state.get("rag_round") or {}
+    result["automation"] = {key: state.get(key) is True for key in
+                            ("enabled", "training_enabled", "rag_round_enabled", "promotion_enabled")}
     building = state.get("rag_build") or {}
     build_status = (latent_api._read(latent_api._run_folder(building["round_id"]) / "status.json")
                     if building.get("round_id") else {})
@@ -483,6 +612,11 @@ def context() -> dict:
         "round_id": building.get("round_id") or round_state.get("round_id"),
         "progress": build_status.get("progress"),
     }
+    if state.get("attempts"):
+        result["optimization"].update(attempts=state["attempts"], max_attempts=expert_joint_evolution.MAX_ATTEMPTS,
+                                      retry_at=state.get("retry_at"))
+    if state.get("queue"):
+        result["optimization"]["queue"] = list(state["queue"])
     training = expert_retraining.status()
     snapshot = None
     if training.get("snapshot_id"):
@@ -498,6 +632,14 @@ def context() -> dict:
     }
     confirmation = _confirmation(round_state, training, production, manual_ids=result.pop("manual_package_ids", []))
     result["confirmation"] = confirmation
+    if direct_enabled:
+        # Confirmation metadata still describes an archived experiment, never a live scheduling gate.
+        confirmation.pop("queued_source_pair", None)
+        confirmation["observation_only"] = True
+    if queued := confirmation.get("queued_source_pair"):
+        result["optimization"].setdefault("queue", []).insert(0, {
+            "round_id": queued.get("standard_run_id"), "source_pair": queued, "status": "queued",
+            "through": training.get("completed_through"), "reason": "等待封存候选结束后使用最新完整训练对。"})
     result["policy"] = {
         **result.get("policy", {}), **expert_joint_evolution.promotion_policy(state),
         "id": lifecycle.POLICY, "minimum_gain": 0, "cost": "double",
@@ -505,6 +647,11 @@ def context() -> dict:
         "calendar_warning": confirmation.get("calendar_warning"),
         "status": round_state.get("status"), "reason": round_state.get("reason") or "同口径独立证据核验后，净收益严格提高才替换。",
     }
+    if policy := confirmation.get("selection_policy"):
+        result["policy"].update(id=policy["version"], version=policy["version"],
+                                minimum_gain=policy["gates"]["min_edge"], min_gain=policy["gates"]["min_edge"],
+                                gates=policy["gates"], weights=policy["weights"],
+                                reason=round_state.get("reason") or "完整核验独立确认、压力成本、相对风险及生产交接优势。")
     result["candidate_replay"] = state.get("candidate_replay")
     pending = result["candidate_replay"] or {}
     clocks = {}
@@ -514,6 +661,8 @@ def context() -> dict:
             if package_id not in clocks:
                 clocks[package_id] = _version_clocks(package_id, model["manifest"])
             model.update(clocks[package_id])
+    if production and production.get("revision"):
+        production.update(_account_clocks(production))
     if pending.get("package_id") and round_state.get("round_id", pending["round_id"]) != pending["round_id"]:
         result["policy"]["reason"] += " 候选回放与当前确认轮不一致，等待重新核验。"
     elif pending.get("package_id"):
@@ -531,6 +680,21 @@ def context() -> dict:
             "selection": "pinned", "reason": (pending.get("decision") or {}).get("reason") or pending.get("reason")}
     if pending.get("status") in {"pending", "blocked"}:
         result["policy"]["reason"] += f" 新候选回放等待恢复：{pending.get('reason', '')}"
+    if direct_enabled:
+        catalog = daily_report._catalog()
+        latest_report = daily_report._load_core(catalog[0]) if catalog else {}
+        direct = direct_release.context(history=True, report=latest_report)
+        result["direct"] = direct
+        if not building and state.get("state") in {"confirming", "waiting_confirmation", "waiting_publication", "decided", "idle"}:
+            result["optimization"].update(round_id=direct["round_id"], message=direct["reason"],
+                                          state={"active": "decided", "blocked": "rag_blocked"}.get(
+                                              direct["state"], "waiting_publication"))
+        result["policy"] = {
+            **expert_joint_evolution.promotion_policy(state), "id": direct["policy"], "version": direct["policy"],
+            "status": direct["state"], "reason": direct["reason"], "cost": "double",
+            "required_checks": [k for k in lifecycle.CHECKS if k != "independent_oos"],
+            "confirmation_sessions": 0,
+        }
     return result
 
 

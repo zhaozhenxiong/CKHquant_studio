@@ -16,6 +16,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from my_strategy.core.paths import AI_AGENT_SCREEN_ROOT, ARTIFACT_RUNS_ROOT  # noqa: E402
 from my_strategy.ml.feature_builder import DEFAULT_FEATURE_COLUMNS  # noqa: E402
 from my_strategy.validation.strategy_acceptance import (  # noqa: E402
     AcceptanceReport,
@@ -25,7 +26,7 @@ from my_strategy.validation.strategy_acceptance import (  # noqa: E402
 )
 
 
-DEFAULT_OUTPUT_ROOT = PROJECT_ROOT / "my_strategy" / "artifacts" / "runs"
+DEFAULT_OUTPUT_ROOT = ARTIFACT_RUNS_ROOT
 
 
 def _default_run_id(mode: str) -> str:
@@ -37,9 +38,26 @@ def _acceptance_output_path(run_id: str) -> Path:
 
 
 def _find_report_for_run(output_root: Path, run_id: str) -> Path:
-    candidates = sorted(output_root.glob(f"reports/*{run_id}*_multi_agent_report.json"))
+    """Resolve the single-stock report by its embedded lineage, never by filename."""
+    candidates = []
+    for path in sorted(output_root.glob("reports/*_multi_agent_report.json")):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            # An unreadable stale report cannot prove a matching run.
+            continue
+        if not isinstance(payload, dict):
+            continue
+        context = payload.get("run_context", {})
+        if not isinstance(context, dict):
+            continue
+        ids = [item["run_id"] for item in (context, payload) if "run_id" in item]
+        if run_id and ids and all(value == run_id for value in ids):
+            candidates.append(path)
     if not candidates:
         raise FileNotFoundError(f"No backtest report found for run {run_id} under {output_root / 'reports'}")
+    if len(candidates) != 1:
+        raise ValueError(f"Multiple reports match run {run_id}, specify --report-path: {candidates}")
     return candidates[0]
 
 
@@ -133,7 +151,7 @@ def main() -> int:
                                  if path is not None})
         return _write_and_print(report, acceptance_path)
 
-    output_root = Path(args.output_root) if args.output_root else PROJECT_ROOT / "my_strategy" / "data" / "processed" / "ai_agent_screen"
+    output_root = Path(args.output_root).resolve() if args.output_root else AI_AGENT_SCREEN_ROOT
     report_path = Path(args.report_path) if args.report_path else _run_backtest(args, run_id, output_root)
     report = audit_backtest_report(
         report_path,

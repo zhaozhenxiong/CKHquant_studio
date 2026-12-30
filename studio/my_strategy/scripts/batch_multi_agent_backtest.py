@@ -558,6 +558,9 @@ def main() -> None:
         sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
 
     args = parse_args()
+    from my_strategy.cli import require_legacy_command
+
+    require_legacy_command()
     if args.save_daily and args.no_save_daily:
         raise ValueError("--save-daily and --no-save-daily cannot be used together")
     if args.fast:

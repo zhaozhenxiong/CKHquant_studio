@@ -212,7 +212,36 @@ def _data_dates() -> dict:
     return {"data_date": raw_date, "index_date": evidence.get("latest_date"), "index_revision": evidence.get("revision")}
 
 
+def gap_evidence(target: str, *, root: Path | None = None) -> dict:
+    """Identify the first missed session without crediting a replay as a forward day."""
+    from .rag_shadow_jobs import trading_sessions
+
+    root = root or root_path()
+    candidate = _active(root)
+    if not candidate:
+        return {}
+    identity = candidate["candidate_id"]
+    days = [d for d in _days(root, identity, "shadow") if d < target]
+    if not days:
+        return {}
+    sealed = set(days)
+    try:
+        calendar = trading_sessions()
+    except (OSError, ValueError):
+        return {"recovery": "交易日历无法核验，先检查日历与封存证据，缺口不补记。"}
+    missing = next((d for d in (v.date().isoformat() for v in calendar)
+                    if days[0] < d < target and d not in sealed), None)
+    if not missing:
+        return {}
+    last = max(d for d in days if d < missing)
+    _snapshot(root, identity, "shadow", last)
+    return {"last_verified": last, "first_missing": missing,
+            "recovery": "保留原账本，重新封存独立候选，从新观察期首个交易日起逐日采集，缺口不补记。"}
+
+
 def status(*, root: Path | None = None) -> dict:
+    from .rag_shadow_accounting import review
+
     root = root or root_path()
     candidate = _active(root)
     common = {"schema": SCHEMA, "state": "shadow", "required_sessions": REQUIRED_SESSIONS,
@@ -238,8 +267,11 @@ def status(*, root: Path | None = None) -> dict:
         "model_version": candidate["identity"]["model_version"], "model_registry_stage": "candidate",
         "historical_gate": False, "first_session": candidate["first_session"],
         "engineering_shadow_days": len(shadows), "latest_replay": {"as_of": replay[-1]} if replay else None,
+        **({"accounting_review": review(root, candidate, current_snapshot)} if current else {}),
         "message": ready_reason if current else attempt["message"] if today_abstained else next_reason,
         "attempt": attempt if attempt.get("as_of") == dates["data_date"] else None,
+        **(gap_evidence(dates["data_date"], root=root)
+           if state == "abstain" and "交易日缺口" in attempt["message"] else {}),
     }
 
 
@@ -279,6 +311,9 @@ def stock_result(symbol: str, *, as_of: str | None = None, mode: str = "shadow",
     common["accounting"] = metadata.get("accounting") or (metadata.get("settlement") or {}).get("accounting")
     common["execute_date"] = (metadata.get("plan") or {}).get("execute_date")
     if mode == "shadow":
+        from .rag_shadow_accounting import review
+
+        common["accounting_review"] = review(root, candidate, doc)
         common["intents"] = {cost: [item for item in package["intents"] if item["stock"] == symbol]
                              for cost, package in (metadata.get("plan") or {}).get("scenarios", {}).items()}
     ledger_day = as_of if doc["ledger"] else metadata.get("last_ledger_day")
@@ -309,14 +344,24 @@ def handle_get(handler, path: str, query: str) -> bool:
         if mode not in {"shadow", "replay"}:
             raise ValueError("报告类型无效。")
         day = _day(args["as_of"]) if "as_of" in args else None
+        from . import rag_observation
+        root = rag_observation.shadow_root(day, mode)
         if route == "status":
-            handler._json(200, status())
+            summary = status(root=root)
+            if observation := rag_observation.status():
+                summary["observation"] = observation
+                if root != root_path():
+                    replay = _days(root_path(), summary["candidate_id"], "replay")
+                    summary["latest_replay"] = {"as_of": replay[-1]} if replay else None
+                    summary["first_session"] = observation.get("first_session")
+                    if summary["status"] == "waiting":
+                        summary["message"] = "独立观察等待同日盘后输入。"
+            handler._json(200, summary)
         elif route == "stock":
-            handler._json(200, stock_result(args.get("symbol", ""), as_of=day, mode=mode))
+            handler._json(200, stock_result(args.get("symbol", ""), as_of=day, mode=mode, root=root))
         else:
             if day is None:
                 raise ValueError("账本请求需要交易日期。")
-            root = root_path()
             candidate = _active(root)
             if candidate is None:
                 raise FileNotFoundError
@@ -353,6 +398,10 @@ def main() -> int:
     command.add_argument("--date", required=True, type=_day)
     command.add_argument("--refresh-sources", action="store_true", help="补采并核验欠缺的尾段成交和复权证据。")
     args = parser.parse_args()
+    if args.action != "status":
+        from my_strategy.cli import require_legacy_command
+
+        require_legacy_command()
     if args.action in {"freeze", "replay", "capture"}:
         from . import rag_shadow_jobs
 

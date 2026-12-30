@@ -21,7 +21,7 @@ from . import (
 from .data_update import trading_sessions
 from .evidence_build import _lock
 from .runner import _write_table, write_json
-from . import expert_decision_evidence
+from . import expert_decision_evidence, expert_promotion_policy as policy
 from .expert_lifecycle_checks import RISK_SCHEMA, portfolio_policy, risk_constraints
 
 
@@ -37,7 +37,7 @@ SHA = expert_replay._sha
 
 
 def _round(round_id: str) -> dict:
-    from my_strategy.model_registry.expert_full_rag_release import candidate_weight_valid
+    from my_strategy.model_registry.expert_full_rag_release import paired_weight_valid
     from . import expert_full_rag_round
 
     record = expert_full_rag_round.load(round_id)
@@ -45,8 +45,7 @@ def _round(round_id: str) -> dict:
     first = expert_replay._day(record["first_session"])
     count = record["confirmation_sessions"]
     if (first <= stamp.date().isoformat() or type(count) is not int or count < 2
-            or record["selected"]["params"]["knn_weight_pct"] != 68
-            or not candidate_weight_valid(record["selected"])
+            or not paired_weight_valid(record["selected"], record.get("selection_policy"))
             or record["selected"]["max_fit_end"] >= first):
         raise ValueError("融合候选没有在首个前瞻交易日前锁定有效的训练与确认口径。")
     return record
@@ -64,15 +63,8 @@ def _inputs(model: dict, first: str, last: str):
     # Only the pinned source used by the recorded policy is read. No resolver
     # can substitute a newer champion while a confirmation is in progress.
     if model.get("kind") in ("expert_hybrid_tuned_fallback", "expert_hybrid_fallback"):
-        from my_strategy.model_registry import expert_fallback, expert_tuned_fallback
-
-        base = expert_fallback.load(root)
-        release = (expert_tuned_fallback.resolve_version(base, model["model_version"])
-                   if model["kind"] == "expert_hybrid_tuned_fallback" else base)
-        if not release or release["release_id"] != model["release_id"]:
-            raise ValueError("找不到封存对照的现任专家版本。")
-        if release.get("blend_policy") and release["blend_policy"]["knn_weight_pct"] != model["params"]["knn_weight_pct"]:
-            raise ValueError("冻结对照与现任专家权重不一致。")
+        from .expert_full_rag_historical_inputs import _release
+        release = _release(root, model)
     else:
         release = {"status": "candidate", "release_id": source, "source_run_id": source, "arm": study.ARM}
     spec = {"symbol": "600000.SH", "start": first, "end": last, "release": release, "diagnostic": True,
@@ -203,6 +195,8 @@ def _archive(root: Path, run_id: str, record: dict, dates: list[str], tables: di
         raise ValueError("确认行情、股池或基准无法对账。")
     evidence = execution.load_market_evidence()
     reports, artifact_files = {}, []
+    upgraded = mode == "prospective" and "selection_policy" in record
+    costs = COSTS | {"stress": record["selection_policy"]["gates"]["stress_multiplier"]} if upgraded else COSTS
     for arm, field in ARMS.items():
         params = record[field]["params"]
         fixed_portfolio = record[field].get("portfolio")
@@ -216,7 +210,7 @@ def _archive(root: Path, run_id: str, record: dict, dates: list[str], tables: di
         if not scores.notna().groupby(market["date"]).any().reindex(sessions, fill_value=False).all():
             raise ValueError("确认账户缺少有效专家评分的交易日。")
         reports[arm] = {}
-        for cost, multiplier in COSTS.items():
+        for cost, multiplier in costs.items():
             output = execution.simulate(market, scores, sessions, benchmark, run_id=run_id, strategy=strategy,
                                         initial_cash=proof["initial_cash"], cost_multiplier=multiplier,
                                         base_cost_model=execution.StudyCostModel(**proof["expense_model"]),
@@ -225,6 +219,8 @@ def _archive(root: Path, run_id: str, record: dict, dates: list[str], tables: di
             checks = _verify_ledger(output, sessions, initial_cash=proof["initial_cash"])
             result = {key: output["metrics"][key] for key in
                       ("total_return", "benchmark_return", "max_drawdown", "mean_daily_turnover")}
+            if upgraded:
+                result.update(policy.ledger_metrics(output["daily"]))
             reports[arm][cost] = {**result, "sessions": len(dates), "trade_rows": len(output["trades"]),
                                   "verification": checks, "risk_verification": risk_constraints(output, strategy)}
             for table in (*TABLES, *expert_decision_evidence.TABLES):
@@ -238,7 +234,8 @@ def _archive(root: Path, run_id: str, record: dict, dates: list[str], tables: di
               "incumbent": record["incumbent"], "locked_at": record["frozen_at"],
               "dates": dates, "start": dates[0], "end": dates[-1], "sessions": len(dates),
               "scope": proof["scope"], "scope_count": len(roster), "roster_sha256": proof["roster_sha256"],
-              "initial_cash": proof["initial_cash"], "expense_model": proof["expense_model"], "costs": COSTS,
+              "initial_cash": proof["initial_cash"], "expense_model": proof["expense_model"], "costs": costs,
+              **({"selection_policy": record["selection_policy"]} if upgraded else {}),
               "observations": observations, "artifacts": artifact_files,
               "decision_evidence_schema": RISK_SCHEMA, **reports}
     if "segments" in proof:
@@ -278,6 +275,7 @@ def _observations(root: Path, record: dict, expected: list[str]) -> list[dict]:
                 or clock._timestamp(item["market_update"]["finished_at"]) > stamp
                 or clock._timestamp(item["market_update"]["finished_at"]).date() != stamp.date()
                 or item["frozen_selection_sha256"] != record["selection_sha256"]
+                or ("selection_policy" in record and item.get("implementation") != record["selection_policy"]["implementation"])
                 or item["previous_sha256"] != (rows[-1]["sha256"] if rows else None)
                 or set(item["files"]) != set(TAPE_FILES)
                 or any(SHA(folder / f"{name}.parquet") != digest for name, digest in item["files"].items())):
@@ -317,6 +315,8 @@ def _progress(round_id: str, target: str, update: dict | None) -> dict:
         rows = _observations(root, record, expected)
         if (root / REPORT).is_file():
             return _state(record, rows, "completed") | {"report": verified_report(round_id)}
+        if "selection_policy" in record and record["selection_policy"] != policy.freeze():
+            return _state(record, rows, "blocked", "专家推理、融合或撮合规则已变化，须重新封存候选。") | {"policy_changed": True}
         if len(rows) < len(expected):
             next_day = expected[len(rows)]
             now = clock._now()
@@ -333,6 +333,8 @@ def _progress(round_id: str, target: str, update: dict | None) -> dict:
             if rows and any(proof[key] != rows[0]["source"][key] for key in
                             ("scope", "scope_count", "roster_sha256", "initial_cash", "expense_model")):
                 raise ValueError("收盘快照的共同股池、初始资金或费率在确认期间发生变化。")
+            if "selection_policy" in record and record["selection_policy"] != policy.freeze():
+                return _state(record, rows, "blocked", "同日采集期间计算规则变化，须重新封存。") | {"policy_changed": True}
             observed = clock._now()
             if observed.date().isoformat() != target:
                 raise ValueError("快照完成时已跨日，不能标为同日收盘观察。")
@@ -344,6 +346,7 @@ def _progress(round_id: str, target: str, update: dict | None) -> dict:
                 for name, frame in tables.items():
                     _write_table(stage / f"{name}.parquet", frame)
                 item = clock._with_hash({
+                    **({"implementation": record["selection_policy"]["implementation"]} if "selection_policy" in record else {}),
                     "schema": OBSERVATION, "session": target, "observed_at": observed.isoformat(timespec="seconds"),
                     "frozen_selection_sha256": record["selection_sha256"],
                     "previous_sha256": rows[-1]["sha256"] if rows else None,
@@ -382,7 +385,10 @@ def verified_report(round_id: str) -> dict:
                 "dates": dates, "start": dates[0], "end": dates[-1], "sessions": record["confirmation_sessions"],
                 "candidate": record["selected"], "incumbent": record["incumbent"], "locked_at": record["frozen_at"],
                 "frozen_selection_sha256": record["selection_sha256"], "observations": rows, "costs": COSTS}
-    if any(data.get(key) != value for key, value in expected.items()):
+    if "selection_policy" in record:
+        expected["selection_policy"] = record["selection_policy"]
+        expected["costs"] = COSTS | {"stress": record["selection_policy"]["gates"]["stress_multiplier"]}
+    if data.get("selection_policy") != record.get("selection_policy") or any(data.get(key) != value for key, value in expected.items()):
         raise ValueError("模型、确认日期或当日原始收盘观察与报告不一致。")
     for key in ("scope", "scope_count", "roster_sha256", "initial_cash", "expense_model"):
         if any(data[key] != row["source"][key] for row in rows):
@@ -395,7 +401,7 @@ def _verify_report_ledgers(root: Path, data: dict) -> None:
     dates = data["dates"]
     recorded_tables = (*TABLES, *expert_decision_evidence.TABLES) if data.get("decision_evidence_schema") == RISK_SCHEMA else TABLES
     required = {f"backtests/{FOLD}/{arm}/{cost}/{table}.parquet"
-                for arm in ARMS for cost in COSTS for table in recorded_tables}
+                for arm in ARMS for cost in data["costs"] for table in recorded_tables}
     files = data["artifacts"]
     if len(files) != len(required) or {row["path"] for row in files} != required:
         raise ValueError("确认报告缺少可核验的两路完整账本。")
@@ -405,7 +411,7 @@ def _verify_report_ledgers(root: Path, data: dict) -> None:
     sessions = pd.DatetimeIndex(dates)
     common_benchmark = None
     for arm in ARMS:
-        for cost in COSTS:
+        for cost in data["costs"]:
             ledger = {key: pd.read_parquet(root / f"backtests/{FOLD}/{arm}/{cost}/{key}.parquet") for key in recorded_tables}
             metrics = data[arm][cost]
             validated = _verify_ledger(ledger, sessions, initial_cash=data["initial_cash"])
@@ -425,6 +431,8 @@ def _verify_report_ledgers(root: Path, data: dict) -> None:
                     if declared != legacy or legacy_over_cap:
                         raise ValueError("确认报告的组合约束证据无法从真实账本复验。")
             daily = ledger["daily"]
+            if "selection_policy" in data and any(metrics.get(key) != value for key, value in policy.ledger_metrics(daily).items()):
+                raise ValueError("确认期回撤、换手、风险比或分段收益无法由账本复验。")
             growth = float(daily["equity"].iloc[-1]) / data["initial_cash"] - 1
             benchmark = daily["benchmark"]
             if common_benchmark is None:

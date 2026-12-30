@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
+import math
 import re
 from pathlib import Path
 from dataclasses import asdict, replace
@@ -16,6 +18,7 @@ from my_strategy.core.run_context import create_run_context, stable_hash
 from my_strategy.model_registry import expert_full_rag_release
 
 from . import expert_full_rag_panel as panel, expert_full_rag_study as study, expert_replay, latent_api
+from . import expert_promotion_policy as promotion
 from .data_update import trading_sessions
 from .evidence_build import _lock
 from .rag_shadow import _now
@@ -23,6 +26,7 @@ from .runner import write_json
 
 
 SCHEMA = "khquant_expert_full_rag_round_v1"
+DIRECT_RANKING = "development_winner_v1"
 TASK = "expert-full-rag-round"
 REPORT = "reports/expert_full_rag_round.json"
 SELECTION = "config/expert_full_rag_round.json"
@@ -119,25 +123,36 @@ def _trial_grid(standard: dict, *, joint: bool) -> dict:
     return {name: values for name, values in standard["search_space"].items() if name != "blend" or joint}
 
 
-def _search(*, replay, standard: dict, trials: int, seed: int, point: dict, joint: bool, score) -> list[dict]:
+def _search(*, replay, standard: dict, trials: int, seed: int, point: dict, joint: bool, score,
+            previous: list[dict]) -> list[dict]:
     import optuna
 
     grid = _trial_grid(standard, joint=joint)
     sampler = optuna.samplers.TPESampler(seed=seed, n_startup_trials=study.portfolio.STARTUP_TRIALS)
     optuna.logging.set_verbosity(optuna.logging.WARNING)
     sampler_study = optuna.create_study(direction="maximize", sampler=sampler)
-    control = point | {"blend": f"68:{point['rag_weight_pct']}"}
-    sampler_study.enqueue_trial({name: control[name] if control[name] in values else values[0]
-                                for name, values in grid.items()})
+    control = point | {"blend": f"{point['knn_weight_pct']}:{point['rag_weight_pct']}"}
+    queued = {name: control[name] if control[name] in values else values[0] for name, values in grid.items()}
+    sampler_study.enqueue_trial(queued)
     seen, outcomes = set(), []
     variant = standard | {"fixed_blend": {name: point[name] for name in study.BASE_BLEND}}
-    for index in range(trials):
+    # Retain the inherited control once per search. Reserve all other draws for
+    # settings this mode has not tested in a preceding arm of the same round.
+    for params in previous:
+        values = params | {"blend": f"{params['knn_weight_pct']}:{params['rag_weight_pct']}"}
+        if (all(values[key] in domain for key, domain in grid.items())
+                and study._params(variant, {key: values[key] for key in grid}) == params):
+            seen.add(tuple(values[key] for key in grid))
+    seen.discard(tuple(queued.values()))
+    capacity = math.prod(len(set(domain)) for domain in grid.values())
+    for index in range(min(trials, capacity - len(seen))):
         trial, sampled = study._next(sampler_study, grid, seen)
         evaluated = score(replay, study._params(variant, sampled))
-        sampler_study.tell(trial, evaluated["development_net_return"])
+        sampler_study.tell(trial, evaluated.get("search_objective", evaluated["development_net_return"]))
         seen.add(tuple(sampled.values()))
         phase = "inherited" if not index else "startup" if index < study.portfolio.STARTUP_TRIALS else "adaptive"
-        outcomes.append(evaluated | {"sampling": phase, "trial_number": trial.number})
+        skipped = trial.number - (outcomes[-1]["trial_number"] + 1 if outcomes else 0)
+        outcomes.append(evaluated | {"sampling": phase, "trial_number": trial.number, "pruned_duplicates": skipped})
     return outcomes
 
 
@@ -201,33 +216,106 @@ def search_summary(ranked: list[dict], trials: int, manual: list[dict]) -> dict:
             "adaptive_trials": sum(r.get("sampling") == "adaptive" for r in rows),
             "inherited_trials": sum(r.get("sampling") == "inherited" for r in rows),
             "unique_trials": len(unique), "total_trials": len(rows), "duplicates": len(rows) - len(unique),
+            "pruned_duplicates": sum(r.get("pruned_duplicates", 0) for r in rows),
             "manual_replayed": replayed, "manual_skipped": len(manual) - replayed}
 
 
+def _quality(replay, *, transform=None) -> dict:
+    frames, sessions = [], []
+    for name in study.DEVELOPMENT:
+        tape = replay.tapes(name)
+        scores = transform(name, tape.scores) if transform else tape.scores
+        frames.append(scores[["date", "stock", "knn_rank", "multimodal_rank"]])
+        sessions.extend(tape.sessions)
+    measured = promotion.quality(pd.concat(frames, ignore_index=True), pd.DatetimeIndex(sessions))
+    return measured | {"knn_weights": promotion.choices(measured)}
+
+
+def _rank_trials(groups: dict, daily: dict, incumbent: dict, sources: dict) -> None:
+    """Rank distinct policies using only development ledgers, never confirmation performance."""
+    from . import evolution_review as review
+
+    unique = {}
+    trials = [item for group in groups.values() for item in group]
+    for trial in trials:
+        key = (trial["mode"], *sorted(trial["params"].items()))
+        unique.setdefault(key, trial)
+    metrics = []
+    for i, (key, trial) in enumerate(unique.items()):
+        frame = daily[key]
+        row = review._metrics(trial | {"entrypoint": "joint"}, frame, list(unique.values()))
+        source = sources[trial["mode"]]
+        portfolio = asdict(replace(study.BASE_PORTFOLIO, **{key: trial["params"][key] for key in study.PARAMS}))
+        same = (incumbent.get("source_run_id") == source["source_run_id"]
+                and incumbent.get("params") == trial["params"] and not incumbent.get("rotation")
+                and (not incumbent.get("portfolio") or incumbent["portfolio"] == portfolio)
+                and (not trial["params"]["rag_weight_pct"] or incumbent.get("scores_sha256") == source["scores_sha256"]))
+        row.update(name=str(i), matches_incumbent=same)
+        metrics.append(row)
+    by_key = dict(zip(unique, metrics, strict=True))
+    review._scores(metrics, list(unique.values()))
+    for trial in trials:
+        row = by_key[(trial["mode"], *sorted(trial["params"].items()))]
+        trial["selection_score"] = row["score"]
+        trial["selection_metrics"] = {key: row[key] for key in (*promotion.WEIGHTS, "neighbors")}
+        trial["matches_incumbent"] = row["matches_incumbent"]
+
+
+def _legacy_selection_order(row: dict) -> tuple:
+    # Old rounds nominated a challenger even when the incumbent scored higher.
+    return (row["matches_incumbent"], -row["selection_score"], -row["development_net_return"])
+
+
+def _selection_order(row: dict) -> tuple:
+    """Use incumbent identity only to resolve an exact tie on all four criteria."""
+    metrics = row["selection_metrics"]
+    return (-row["selection_score"], -row["development_net_return"], -metrics["drawdown"],
+            metrics["turnover"], not row["matches_incumbent"])
+
+
 def _select(standard, trend, sources: dict, *, trials: int, seed: int, status, manual=(),
-            weights=study.RAG_WEIGHTS) -> tuple[list[dict], dict]:
+            weights=study.RAG_WEIGHTS, quality: dict | None = None, incumbent: dict | None = None,
+            direct: bool = False) -> tuple[list[dict], dict]:
+    order = _selection_order if direct else _legacy_selection_order
     cached = {}
     groups = {name: [] for name in ENTRYPOINTS}
-    total = 2 * (len(weights) + 1 + trials * 2) + 1 + len(manual)
+    daily = {}
+    mixes = {mode: quality[mode]["knn_weights"] if quality else [68] for mode in sources}
+    total = sum(len(mix) * (len(weights) + 1) + 2 * trials for mix in mixes.values()) + 1 + len(manual) + int(direct)
 
     def score(replay, params: dict) -> dict:
         key = (replay.mode, *sorted(params.items()))
         if key not in cached:
             count = len(cached) + 1
             status("development", f"正在复验全量合格股参数，第 {count} 组，最多 {total} 组。", count, total)
-            result = replay.summary(study.DEVELOPMENT, params, COMPARISON_COST)
+            frames = []
+            result = replay.summary(study.DEVELOPMENT, params, COMPARISON_COST,
+                                    **({"development_daily": frames} if quality else {}))
             cached[key] = {"mode": replay.mode, "params": params, "development_net_return": study._objective(result),
                            "development_folds": result["folds"]}
+            if quality:
+                daily[key] = pd.concat(frames, ignore_index=True)
+                metrics = result["aggregate"]
+                # The TPE proposal uses a fixed risk-adjusted objective. Final ranks use all seven axes.
+                cached[key]["search_objective"] = (metrics["median_excess_return"] + metrics["worst_drawdown"]
+                                                   - metrics["mean_daily_turnover"])
         return cached[key]
 
     def winner(rows):
-        return max(rows, key=lambda item: item["development_net_return"])
+        if "selection_score" in rows[0]:
+            return min(rows, key=order)
+        return max(rows, key=lambda item: item.get("search_objective", item["development_net_return"]))
 
     default = study.PORTFOLIO_BASELINE | study.DEFAULT_BLEND
     for replay, entry in ((standard, "single"), (trend, "trend")):
-        groups[entry].append(score(replay, default))
+        mix = mixes[replay.mode]
+        if not mix:
+            del groups[entry]
+            continue
+        groups[entry].extend(score(replay, default | {"knn_weight_pct": k}) for k in mix)
         grid = sources[replay.mode]
-        points = [score(replay, default | {"rag_weight_pct": weight}) for weight in weights]
+        points = [score(replay, default | {"knn_weight_pct": k, "rag_weight_pct": weight})
+                  for k in mix for weight in weights]
         for name in ("blend_weight", "portfolio", "joint"):
             for item in manual:
                 if not item.get("reason") and item["entrypoint"] == name and item["mode"] == replay.mode:
@@ -236,17 +324,32 @@ def _select(standard, trend, sources: dict, *, trials: int, seed: int, status, m
             if name != "joint":
                 joint = name == "portfolio"
                 points = _search(replay=replay, standard=grid, trials=trials, seed=seed + int(joint),
-                                 point=winner(points)["params"], joint=joint, score=score)
+                                 point=winner(points)["params"], joint=joint, score=score,
+                                 previous=[r["params"] for r in cached.values() if r["mode"] == replay.mode])
 
+        # A sampled grid need not contain the incumbent. Include it once when
+        # its frozen source, development inputs and parameters are comparable.
+        if (direct and incumbent and not incumbent.get("rotation")
+                and incumbent.get("source_run_id") == grid["source_run_id"]):
+            params = incumbent["params"]
+            if (params["knn_weight_pct"] in mix and set(params) == set(study.BASELINE)
+                    and (not params["rag_weight_pct"] or (params["rag_weight_pct"] in weights
+                         and incumbent.get("scores_sha256") == grid["scores_sha256"]))
+                    and all(params[k] in grid["search_space"][k] for k in study.PARAMS)
+                    and (replay.mode, *sorted(params.items())) not in cached):
+                groups["joint"].append(score(replay, params) | {"sampling": "incumbent"})
+
+    if quality:
+        _rank_trials(groups, daily, incumbent or {}, sources)
     candidates = []
     for entrypoint, rows in groups.items():
         chosen = winner(rows)
         source = sources[chosen["mode"]]
-        policy = {"weight_policy": WEIGHT_POLICY} if weights == AUTO_WEIGHTS else {}
+        policy = {"weight_policy": promotion.VERSION if quality else WEIGHT_POLICY} if weights == AUTO_WEIGHTS else {}
         candidates.append({"entrypoint": entrypoint, **policy, **{key: source[key] for key in
             ("mode", "source_run_id", "rag_panel_run_id", "max_fit_end", "source_sha256", "source_config_sha256",
              "scores_sha256", "predictions_sha256", "hybrid_sha256")}, **chosen, "trials": rows})
-    ranked = sorted(candidates, key=lambda item: -item["development_net_return"])
+    ranked = sorted(candidates, key=order if quality else lambda item: -item["development_net_return"])
     return ranked, score(standard, study.BASELINE)
 
 
@@ -272,7 +375,7 @@ def selected_source(record: dict) -> dict:
 def _archive_candidates(root: Path, ranked: list[dict], replays: dict, status) -> None:
     """Recompute each entrypoint winner with persisted execution checks."""
     for number, candidate in enumerate(ranked, start=1):
-        status("verify_candidates", "正在核验五个入口赢家的真实成交账本。", number, len(ranked))
+        status("verify_candidates", "正在核验各入口赢家的真实成交账本。", number, len(ranked))
         checked = replays[candidate["mode"]].summary(
             study.DEVELOPMENT, candidate["params"], COMPARISON_COST,
             archive=(root, f"candidate-{candidate['entrypoint']}"),
@@ -283,9 +386,62 @@ def _archive_candidates(root: Path, ranked: list[dict], replays: dict, status) -
                          portfolio=asdict(replace(study.BASE_PORTFOLIO, **{key: candidate["params"][key] for key in study.PARAMS})))
 
 
+def _archive_native(root: Path, record: dict, replay: study.Replay) -> dict:
+    """Archive a same-window comparison only after candidate rankings have been decided."""
+    from . import expert_lifecycle_checks
+
+    prior = record["incumbent"]
+    try:
+        checked = replay.summary(study.DEVELOPMENT, prior["params"], COMPARISON_COST,
+                                 archive=(root, "candidate-native"), native_record=record)
+        receipt = {"entrypoint": "native", "package_id": prior["strategy_package_id"],
+                   "revision": prior["strategy_revision"], "portfolio": prior["portfolio"],
+                   "params": prior["params"], "model_id": prior["model_id"],
+                   "development_net_return": study._objective(checked), "development_folds": checked["folds"],
+                   "development_artifacts": checked["artifacts"]}
+        if not all(expert_lifecycle_checks.development_checks(root, receipt, record).values()):
+            raise ValueError("现任同窗复验的风险或决策账本未通过复核。")
+        return {"status": "verified", **receipt}
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, AssertionError, latent_api.RouteError) as error:
+        logging.getLogger(__name__).warning("无法生成现任同窗比较凭证", exc_info=True)
+        return {"status": "unavailable", "reason": str(error)[:300]}
+
+
+def _verify_direct_ranking(ranked: list[dict], quality: dict) -> None:
+    """Recompute seven-axis scores over the sealed trials, then verify every finalist."""
+    from . import evolution_review as review
+
+    trials = [trial for winner in ranked for trial in winner["trials"]]
+    rows = []
+    for index, trial in enumerate(trials):
+        metrics = trial["selection_metrics"]
+        if (set(metrics) != {*promotion.WEIGHTS, "neighbors"}
+                or any(not math.isfinite(value) for value in metrics.values() if value is not None)
+                or metrics["drawdown"] is None or metrics["turnover"] is None
+                or not math.isfinite(trial["development_net_return"])
+                or trial["params"]["knn_weight_pct"] not in promotion.choices(quality[trial["mode"]])):
+            raise ValueError("直接轮开发试验质量或指标无效。")
+        rows.append(dict(metrics, name=str(index), mode=trial["mode"], entrypoint="joint", params=trial["params"]))
+    review._scores(rows, trials)
+    if any(row["score"] != trials[int(row["name"])]["selection_score"] for row in rows):
+        raise ValueError("直接轮多目标评分与封存试验不一致。")
+    for finalist in ranked:
+        best = min(finalist["trials"], key=_selection_order)
+        # Archiving adds execution proofs and regime ledgers to the folds.
+        # Compare the original metrics as a subset, preserving those receipts.
+        if (any(finalist.get(key) != value for key, value in best.items() if key != "development_folds")
+                or any(finalist["development_folds"][fold].get(key) != value
+                       for fold, metrics in best["development_folds"].items() for key, value in metrics.items())):
+            raise ValueError("直接轮入围参数并非组内第一名。")
+
+
 def _verify_selection(record: dict, frozen: dict) -> None:
     selected = record["selected"]
     ranked = record["development"]["candidates"]
+    ranking = record.get("ranking_policy")
+    if (ranking not in (None, DIRECT_RANKING) or ranking != record.get("request", {}).get("ranking_policy")
+            or ranking and ("priority_rotation" in record or not record.get("selection_policy"))):
+        raise ValueError("全量轮次的开发排名版本与封存请求不一致。")
     if "priority_rotation" in record:
         from .v2_rotation_candidate import verify
         verify(record)
@@ -294,14 +450,31 @@ def _verify_selection(record: dict, frozen: dict) -> None:
         if any(rotation_options(item) for item in ranked):
             raise ValueError("普通搜索轮次不能附带未核验的四批调仓配置。")
         entries = ENTRYPOINTS
+    policy = record.get("selection_policy")
+    if policy and "priority_rotation" not in record:
+        quality = record["development"]["quality"]
+        order = _legacy_selection_order
+        if ranking == DIRECT_RANKING:
+            _verify_direct_ranking(ranked, quality)
+            order = _selection_order
+        entries = ["blend_weight", "portfolio", "joint"]
+        for mode, entry in (("standard", "single"), ("supertrend", "trend")):
+            if promotion.choices(quality[mode]):
+                entries.append(entry)
+        if (policy.get("weights") != promotion.WEIGHTS or policy.get("gates") != promotion.GATES
+                or not ranked
+                or any(item["params"]["knn_weight_pct"] not in promotion.choices(quality[item["mode"]])
+                       or not math.isfinite(item["selection_score"]) for item in ranked)
+                or ranked != sorted(ranked, key=order)):
+            raise ValueError("候选质量、权重或开发多目标排名与封存规则不符。")
     matching = {key: value for key, value in ranked[0].items() if key != "trials"} if ranked else None
     if (not ranked or {entry["entrypoint"] for entry in ranked} != set(entries)
             or len(ranked) != len(entries) or selected != matching
-            or any(item["params"]["knn_weight_pct"] != 68 or not expert_full_rag_release.candidate_weight_valid(item)
+            or any(not expert_full_rag_release.paired_weight_valid(item, policy)
                    or item.get("weight_policy") != record["development"].get("weight_policy") for item in ranked)
-            or any(current["development_net_return"] < following["development_net_return"]
-                   for current, following in zip(ranked, ranked[1:]))):
-        raise ValueError("全量轮次的开发排序或 68/32 选择不一致。")
+            or (not policy and any(current["development_net_return"] < following["development_net_return"]
+                                   for current, following in zip(ranked, ranked[1:])))):
+        raise ValueError("全量轮次的开发排序或专家配方不一致。")
     if frozen != {key: value for key, value in record.items() if key not in ("run", "selection_sha256")}:
         raise ValueError("全量轮次报告与确认前封存的选择不一致。")
     selected_source(record)
@@ -320,7 +493,8 @@ def load(run_id: str) -> dict:
 
 
 def prepare(*, run_id: str, standard_run_id: str, trend_run_id: str, as_of_date: str, trials: int = DEFAULT_TRIALS,
-            seed: int = 42, standard_panel_id: str | None = None, trend_panel_id: str | None = None) -> dict:
+            seed: int = 42, standard_panel_id: str | None = None, trend_panel_id: str | None = None,
+            direct: bool = False) -> dict:
     """Evaluate on frozen development dates and reserve unseen sessions for the sole winner."""
     if (not isinstance(run_id, str) or not latent_api.ID.fullmatch(run_id) or type(trials) is not int or not 1 <= trials <= 120
             or type(seed) is not int or not 0 <= seed < 2**32 - 1):
@@ -331,6 +505,8 @@ def prepare(*, run_id: str, standard_run_id: str, trend_run_id: str, as_of_date:
         arguments = {"standard_run_id": standard_run_id, "trend_run_id": trend_run_id,
                      "standard_panel_id": standard_panel_id, "trend_panel_id": trend_panel_id,
                      "as_of_date": as_of_date, "trials": trials, "seed": seed}
+        if direct:
+            arguments["ranking_policy"] = DIRECT_RANKING
         if (root / REPORT).is_file():
             record = load(run_id)
             if record["request"] != arguments:
@@ -359,9 +535,11 @@ def _prepare(root: Path, run_id: str, arguments: dict) -> dict:
         if any(receipt["max_fit_end"] >= as_of for receipt in sources.values()):
             raise ValueError("全量轮次训练标签截止须早于准备所用交易日。")
         incumbent = expert_full_rag_release.current_incumbent()
-        identity = {"request": arguments, "sources": sources, "development": _windows(standard),
+        policy = promotion.freeze()
+        identity = {"request": arguments, "selection_policy": policy, "sources": sources, "development": _windows(standard),
                     "incumbent": incumbent, "comparison_cost": COMPARISON_COST,
-                    "expert_mix": study.EXPERT_MIX, "implementation_sha256": expert_replay._sha(Path(__file__))}
+                    "expert_mix": promotion.VERSION, "source_expert_mix": study.EXPERT_MIX,
+                    "implementation_sha256": expert_replay._sha(Path(__file__))}
         context = create_run_context(task=TASK, as_of_date=as_of, config=identity, seed=arguments["seed"],
                                      data_version=stable_hash(identity), run_id=run_id)
         replays = {}
@@ -372,15 +550,22 @@ def _prepare(root: Path, run_id: str, arguments: dict) -> dict:
         if not roster.equals(replays["supertrend"].roster):
             raise ValueError("普通与趋势专家的完整名录不一致。")
         manual = _manual_inputs(strategy_lifecycle.manual_rag_candidates(), standard, stable_hash(sorted(roster.index)))
-        grid = standard["search_space"] | {"blend": ["68:0", *standard["search_space"]["blend"]]}
-        evidence = {mode: receipt | {"search_space": grid}
-                    for mode, receipt in sources.items()}
+        quality = {mode: _quality(replay) for mode, replay in replays.items()}
+        write_json(root / "reports" / "development_quality.json", {"run_id": run_id, "quality": quality, "policy": policy})
+        if not any(item["knn_weights"] for item in quality.values()):
+            raise ValueError("两路专家均缺少可区分的连续开发评分，暂停生成候选。")
+        for item in manual:
+            if not item.get("reason") and item["params"]["knn_weight_pct"] not in quality[item["mode"]]["knn_weights"]:
+                item["reason"] = "原专家权重未通过本轮开发评分质量检查。"
+        grids = {mode: standard["search_space"] | {
+            "blend": [f"{k}:{rag}" for k in item["knn_weights"] for rag in (0, *range(5, 31))]}
+                 for mode, item in quality.items()}
+        evidence = {mode: receipt | {"search_space": grids[mode]} for mode, receipt in sources.items()}
         ranked, baseline = _select(replays["standard"], replays["supertrend"], evidence,
                                    trials=arguments["trials"], seed=arguments["seed"], status=status, manual=manual,
-                                   weights=AUTO_WEIGHTS)
+                                   weights=AUTO_WEIGHTS, quality=quality, incumbent=incumbent,
+                                   direct=arguments.get("ranking_policy") == DIRECT_RANKING)
         _archive_candidates(root, ranked, replays, status)
-        if expert_full_rag_release.current_incumbent() != incumbent:
-            raise ValueError("开发轮次期间生产版本发生变化，须对新现任重新冻结。")
         now = _now()
         calendar = trading_sessions()
         next_dates = calendar[calendar > pd.Timestamp(now.date())]
@@ -393,25 +578,42 @@ def _prepare(root: Path, run_id: str, arguments: dict) -> dict:
             "mode": selected["mode"], "scope": standard["scope"], "scope_count": len(roster),
             "universe_sha256": stable_hash(sorted(roster.index)), "incumbent": incumbent,
             "standard": sources["standard"], "trend": sources["supertrend"], "selected": selected,
-            "expert_mix": study.EXPERT_MIX, "comparison_cost": COMPARISON_COST,
+            "expert_mix": promotion.VERSION, "selection_policy": policy, "comparison_cost": COMPARISON_COST,
             "expense_model": standard["expense_model"], "initial_cash": standard["initial_cash"],
             "execution_evidence": standard["execution_evidence"],
             "frozen_at": now.isoformat(timespec="seconds"), "first_session": next_dates[0].date().isoformat(),
             "confirmation_sessions": CONFIRMATION_SESSIONS,
             "calendar_sessions_at_freeze": min(len(next_dates), CONFIRMATION_SESSIONS),
             "development": {"windows": _windows(standard), "baseline": baseline, "candidates": ranked,
-                            "weight_policy": WEIGHT_POLICY,
+                            "weight_policy": promotion.VERSION, "quality": quality,
                             "manual_candidates": manual, "search_summary": search_summary(ranked, arguments["trials"], manual),
                             "coverage": {mode: {name: replay.coverage(name) for name in study.DEVELOPMENT}
                                          for mode, replay in replays.items()},
-                            "search_space": {"rag_weight_pct": list(AUTO_WEIGHTS), "joint": grid}},
+                            "search_space": {"rag_weight_pct": list(AUTO_WEIGHTS), "joint": grids["standard"],
+                                             "by_mode": grids}},
         }
+        if "ranking_policy" in arguments:
+            record["ranking_policy"] = arguments["ranking_policy"]
+        if incumbent.get("strategy_package_id") and incumbent["kind"] in (
+                "expert_hybrid_fallback", "expert_hybrid_tuned_fallback"):
+            status("verify_production", "按两段开发窗口复验现任原生生产策略。")
+            record["development"]["production"] = _archive_native(root, record, replays[selected["mode"]])
+        if policy != promotion.freeze():
+            raise ValueError("开发期间专家推理、融合或执行策略发生变化，禁止封存。")
+        if expert_full_rag_release.current_incumbent() != incumbent:
+            raise ValueError("开发轮次期间生产版本发生变化，须对新现任重新冻结。")
+        sealed = _now()
+        if sealed.date() != now.date():
+            raise ValueError("同窗复验期间日期发生变化，须重新核对确认首日。")
+        record["frozen_at"] = sealed.isoformat(timespec="seconds")
         if (root / SELECTION).is_file():
             raise ValueError("已冻结的选择文件缺少完整报告，禁止覆盖。")
         write_json(root / SELECTION, record)
         result = {**record, "run": context.to_dict(), "selection_sha256": expert_replay._sha(root / SELECTION)}
         write_json(root / REPORT, result)
-        status("selected", "最优开发候选及现任版本已封存，等待新交易日复验。", 1, 1, state="completed")
+        message = ("本轮开发第一名已封存，等待回放核验与交接。" if "ranking_policy" in record
+                   else "最优开发候选及现任版本已封存，等待新交易日复验。")
+        status("selected", message, 1, 1, state="completed")
         return load(run_id)
     except Exception as error:
         status("failed", str(error), state="failed")

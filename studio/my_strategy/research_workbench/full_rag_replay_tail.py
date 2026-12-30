@@ -146,10 +146,60 @@ def joined(archive, base: dict, items: list[dict]) -> dict:
     return backfill._combine(base, suffix, pd.DatetimeIndex(dates))
 
 
-def _publish(archive, items: list[dict], existing: list[str], dates: list[str]) -> dict:
+def _archive_coverage(tables: dict, day: pd.Timestamp) -> dict:
+    """Account for each listed security using the frozen market and dated status evidence."""
+    roster = tables["roster"]
+    active = set(roster.loc[pd.to_datetime(roster.list_date).le(day) &
+                            (roster.delist_date.isna() | pd.to_datetime(roster.delist_date).gt(day)), "stock"])
+    market, status = tables["market"], tables["status"]
+    traded = set(market.loc[market.date.eq(day) & market.has_trade_price.eq(True), "stock"])
+    closed = set(status.loc[status.date.eq(day) & status.market_status.isin(["suspended", "delisted"]), "stock"])
+    if traded & closed:
+        raise ValueError(f"{day.date()} 归档成交与非交易证据冲突。")
+    return {"roster_stocks": len(active), "traded": len(traded),
+            "missing_raw_or_status": sorted(active - traded - closed)}
+
+
+def _archived_tape(record: dict, sessions: pd.DatetimeIndex) -> tuple[dict, dict]:
+    """Bridge an evaluation day only with its own frozen fold and mature retrieval panel."""
+    from . import expert_full_rag_historical_inputs as history, expert_full_rag_historical_scores as scores
+    from . import expert_full_rag_panel as panel, expert_full_rag_round as rounds, expert_tail_replay
+
+    receipt = rounds.selected_source(record)
+    saved, report = panel.load(receipt["rag_panel_run_id"])
+    evidence = report["retrieval"]
+    if (report["scores_sha256"] != receipt["scores_sha256"]
+            or report["source_run_id"] != receipt["source_run_id"]
+            or report["source_files"] != receipt["market_sources"]
+            or report["index_revision"] != receipt["rag_index_revision"]
+            or evidence["index_revision"] != report["index_revision"]
+            or evidence["index_latest_date"] < str(sessions[-1].date())
+            or evidence["label_maturity_policy"] != scores.MATURITY
+            or evidence["label_verification"] != scores.RECOMPUTED):
+        raise ValueError("封存日缺少同版 RAG 评分或标签时点证据。")
+    rag = saved.loc[saved.date.isin(sessions)].copy()
+    del saved
+    scores._validate(rag, sessions)
+    tables, proof = history.load(record, sessions)
+    folds = proof["experts"]["selected"]
+    if not folds or any(fold.get("continued_dates") for fold in folds):
+        raise ValueError("封存日必须使用所属样本外折的原始预测。")
+    eligible = tables["market"].loc[tables["market"].signal_eligible.eq(True), panel.KEYS]
+    if not pd.MultiIndex.from_frame(eligible).sort_values().equals(pd.MultiIndex.from_frame(rag[panel.KEYS]).sort_values()):
+        raise ValueError("封存日 RAG 评分与同版合格股票日不同。")
+    tables["rag"] = rag
+    coverage = {str(day.date()): _archive_coverage(tables, day) for day in sessions}
+    proof["experts"]["selected"] = {"archived_windows": folds, "daily_input_coverage": coverage}
+    proof.update(replay_origin="archived_oof", source_receipt=receipt, rag=evidence,
+                 input_revision=expert_tail_replay.input_revision())
+    return tables, proof
+
+
+def _publish(archive, items: list[dict], existing: list[str], dates: list[str], *, archived=False) -> dict:
     record = confirmation._round(archive.report["round_id"])
     base = joined(archive, base_tape(archive), items)
-    suffix, proof = confirmation._read_tape(record, pd.DatetimeIndex(dates))
+    reader = _archived_tape if archived else confirmation._read_tape
+    suffix, proof = reader(record, pd.DatetimeIndex(dates))
     if any(proof[key] != archive.report[key] for key in (*backfill.SCOPE, "initial_cash", "expense_model")):
         raise ValueError("续接前后的冻结股票池、账户资金或费用不一致。")
     daily = proof["experts"]["selected"]["daily_input_coverage"]
@@ -190,21 +240,35 @@ def extend(archive, target: str) -> dict:
             return {"end": after, "added": 0}
         if dates[-1] != target or target > (market_end() or ""):
             raise ValueError("续接目标须为已入库的交易日。")
-        try:
-            last = _publish(archive, items, existing, dates)
-        except _ERRORS as error:
-            if len(dates) == 1:
-                write_json(archive.folder / STATUS, {"session": dates[0], "target": target, "message": str(error)})
-                raise
-            LOG.warning("Full RAG replay batch through %s failed, checking dates in order: %s", target, error)
-            for day in dates:
-                try:
-                    last = _publish(archive, items, existing, [day])
-                except _ERRORS as day_error:
-                    write_json(archive.folder / STATUS, {"session": day, "target": target, "message": str(day_error)})
+        # A freshly sealed model can have OOF evidence on the seal date. Never run
+        # the post-evaluation inference path over that day, even on a later retry.
+        cutoff = after
+        if archive.metadata["replay_basis"] == "historical_training_replay":
+            from . import expert_full_rag_panel as panel
+            record = confirmation._round(archive.report["round_id"])
+            cutoff = panel.source_scope(record["selected"]["source_run_id"])[3]["end"]
+        for archived in (True, False):
+            block = [day for day in dates if (day <= cutoff) == archived]
+            if not block:
+                continue
+            try:
+                last = _publish(archive, items, existing, block, archived=archived)
+            except _ERRORS as error:
+                if len(block) == 1:
+                    write_json(archive.folder / STATUS, {"session": block[0], "target": target, "message": str(error)})
                     raise
+                LOG.warning("Replay through %s failed, checking dates in order: %s", block[-1], error)
+                for day in block:
+                    try:
+                        last = _publish(archive, items, existing, [day], archived=archived)
+                    except _ERRORS as day_error:
+                        write_json(archive.folder / STATUS, {"session": day, "target": target, "message": str(day_error)})
+                        raise
+                    items.append(last)
+                    existing.append(day)
+            else:
                 items.append(last)
-                existing.append(day)
+                existing.extend(block)
         return {"end": target, "added": len(dates), "run_id": last["run_id"]}
 
 

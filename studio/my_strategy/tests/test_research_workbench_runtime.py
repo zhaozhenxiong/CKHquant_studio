@@ -58,7 +58,7 @@ def test_missed_close_uses_last_verified_session_and_wall_clock_for_retries(monk
     monkeypatch.setattr(data_api, "_latest_raw_date", lambda: "2026-12-11")
     monkeypatch.setattr(data_api, "_jobs", lambda: [])
     data_api._automatic_update(now, 15, catch_up=True)
-    assert len(calls) == 1
+    assert calls[1:] == [{"scheduled_at": now, "target_date": "2026-12-11", "verify_existing": True}]
 
 
 def test_runtime_readiness_distinguishes_closed_and_published_days(monkeypatch):
@@ -75,8 +75,9 @@ def test_runtime_readiness_distinguishes_closed_and_published_days(monkeypatch):
 
 
 def test_data_page_reports_real_market_training_and_interrupted_confirmation(monkeypatch):
-    from my_strategy.research_workbench import expert_retraining, expert_joint_evolution, market_quotes
+    from my_strategy.research_workbench import direct_release, expert_retraining, expert_joint_evolution, market_quotes
 
+    monkeypatch.setattr(direct_release, "enabled", lambda: False)
     monkeypatch.setattr(market_quotes, "snapshot", lambda: {"status": "available", "date": "2026-12-11"})
     monkeypatch.setattr(expert_retraining, "_read", lambda: {"state": "training", "target_day": "2026-12-11"})
     monkeypatch.setattr(expert_joint_evolution, "_state", lambda: {

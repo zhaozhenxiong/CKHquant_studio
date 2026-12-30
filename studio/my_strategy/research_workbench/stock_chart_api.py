@@ -651,6 +651,17 @@ def handle_get(handler: Any, path: str, query: str | dict[str, list[str]]) -> bo
         elif route == "catalog":
             args = _params(query, {"symbol"})
             payload = catalog(_symbol(args.get("symbol", [DEFAULT_SYMBOL])[0]))
+        elif route in {"forecast", "forecasts"}:
+            from . import stock_forecast_jobs as jobs
+
+            required = {"run_id"} if route == "forecast" else {"symbol", "as_of"}
+            args = _params(query, required)
+            if set(args) != required:
+                _error(400, "invalid_query", "缺少预测运行标识或股票与截止日。")
+            if route == "forecast":
+                payload = jobs.read(args["run_id"][0])
+            else:
+                payload = jobs.history(_symbol(args["symbol"][0]), _date(args["as_of"][0]))
         elif route == "legacy-evidence":
             from . import stock_chart_legacy
 
@@ -707,6 +718,21 @@ def _replay_request(handler: Any) -> dict:
 
 
 def handle_post(handler: Any, path: str) -> bool:
+    if path == "/api/stock-chart/forecast":
+        from . import stock_forecast_jobs as jobs
+
+        try:
+            size = int(handler.headers.get("Content-Length", "0"))
+            if not 0 < size <= 2048 or handler.headers.get_content_type() != "application/json":
+                raise ValueError("请提交 JSON 格式的预测参数。")
+            handler._json(202, jobs.submit(json.loads(handler.rfile.read(size))))
+        except latent_api.RouteError as error:
+            handler._json(error.status, {"message": str(error), "code": error.code})
+        except (TypeError, ValueError, OverflowError) as error:
+            handler._json(400, {"message": f"预测参数无效：{error}", "code": "invalid_request"})
+        except OSError as error:
+            handler._json(500, {"message": f"预测任务无法保存：{error}", "code": "forecast_storage"})
+        return True
     if path != "/api/stock-chart/replay":
         return False
     try:

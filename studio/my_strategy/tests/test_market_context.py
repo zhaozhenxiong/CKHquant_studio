@@ -8,6 +8,43 @@ import pytest
 from my_strategy.research_workbench import expert_api, latent_api, market_context as market, market_quotes
 
 
+def test_stale_market_offers_pinned_close_but_keeps_live_signals_empty(monkeypatch):
+    day = "2026-12-25"
+    source = object()
+    current = dict(close={"as_of":day}, close_run="published", quote_revision="signed", historical=False)
+    monkeypatch.setattr(market, "_open", lambda options: (source, current))
+    stale = dict(date=day, revision="signed", status="stale")
+    live, meta, _ = market._live_source(dict(mode="latest"), stale)
+    assert live is None and meta["verified_archive"] == {"run":"published", "date":day}
+    assert market._live_source(dict(mode="archive", close_run="published"), stale)[0] is source
+
+
+def test_tail_market_only_uses_signed_adjusted_prices(tmp_path, monkeypatch):
+    from my_strategy.research_workbench import expert_tail_replay, full_rag_replay_tail as tail
+
+    day = "2026-12-15"
+    folder = tmp_path / "data_snapshots"
+    folder.mkdir()
+    root = tmp_path / "tail"
+    adjusted = root / "versions" / "signed" / "verified_tail_hfq.parquet"
+    adjusted.parent.mkdir(parents=True)
+    monkeypatch.setattr(expert_tail_replay, "TAIL_HFQ", root / adjusted.name)
+    pd.DataFrame([dict(stock="000001.SZ", date=day, open=19., high=21., low=18., close=20.)]).to_parquet(adjusted)
+    pd.DataFrame([dict(stock="000001.SZ", date=day, trade_close=10., amount=20., industry="J66", has_trade_price=True),
+                  dict(stock="000002.SZ", date=day, trade_close=11., amount=25., industry="J66", has_trade_price=True)]
+                 ).to_parquet(folder / "market.parquet")
+    pd.DataFrame([dict(date=day, close=4000.)]).to_parquet(folder / "benchmark.parquet")
+    ref = {"path": str(adjusted), "sha256": market.expert_replay._sha(adjusted)}
+    report = {"dates": [day], "sources": {"input_revision": {"hfq": ref}}}
+    monkeypatch.setattr(tail, "_manifest", lambda *a: (tmp_path, report))
+    frame, benchmark = market._frozen_tail(None, [{}], {day})
+    assert frame["close"].iloc[0] == 20. and pd.isna(frame["close"].iloc[1])
+    assert benchmark.iloc[0] == 4000.
+    adjusted.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="复权"):
+        market._frozen_tail(None, [{}], {day})
+
+
 DAYS = ["2026-12-09", "2026-12-10", "2026-12-11"]
 
 
@@ -55,6 +92,26 @@ def test_invalid_input_rejected(query):
     with pytest.raises(latent_api.RouteError) as error:
         market.context(query)
     assert error.value.status == 400
+
+
+@pytest.mark.parametrize("state", ["active", "pending", "paused", "blocked", "rolled_back"])
+def test_direct_market_uses_live_production_for_both_reads_but_preserves_pins(source, monkeypatch, state):
+    from my_strategy.research_workbench import direct_release
+
+    direct = {"enabled": True, "state": state, "active_package_id": source.package_id}
+    if state == "rolled_back":
+        direct.update(state="active", reason="已回滚，当前沿用恢复版本。", package_id=source.package_id)
+    monkeypatch.setattr(direct_release, "context", lambda: direct)
+    monkeypatch.setattr(market, "_open", lambda opts: (
+        source, {"selection": opts["selection"], "lifecycle_revision": 2}))
+    for params, expected in (("", "production"), ("&close_run=original", "research_best"),
+                             ("&run=original", "research_best"), ("&model_id=" + "b" * 16, "research_best"),
+                             ("&package_id=" + "a" * 64, "research_best")):
+        query = "mode=latest&selection=research_best" + params
+        result = market.context(query)
+        assert result["selection"] == expected and result["direct"] == direct
+        assert result["strategy"]["selection"] == market.strategy(query)["context"]["selection"] == expected
+        assert result["strategy"]["date"] == DAYS[-1] and result["strategy"]["package_id"] == source.package_id
 
 
 def test_latest_quotes_and_fixed_strategy_have_independent_dates(source, monkeypatch):
@@ -116,22 +173,57 @@ def test_legacy_decision_schema_without_run_id_requires_bound_hash(tmp_path, mon
 def test_non_rebalance_keeps_actual_daily_scores_without_creating_targets(source, monkeypatch):
     parts = pd.DataFrame({"date": [DAYS[-1]] * 3, "stock": ["600001.SH", "600002.SH", "600003.SH"],
                           "score": [.8, .9, None], "signal_eligible": [True, False, True], "knn_rank": [.7, .9, None]})
-    monkeypatch.setattr(market, "_decision", lambda _s, _a, table, _d: parts if table == "score_components" else
-                        pd.DataFrame(columns=["date", "stock", "target_weight"]))
+    monkeypatch.setattr(market, "_decision", lambda _s, _a, table, day: parts.loc[parts.date.eq(day)]
+                        if table == "score_components" else pd.DataFrame(columns=["date", "stock", "target_weight"]))
     result = market.strategy("table=candidates&date=2026-12-11")
     assert result["basis"] == "scores_only"
     assert [row["stock"] for row in result["rows"]] == ["600001.SH"]
+    assert result["rows"][0]["rank"] == 1 and result["rows"][0]["comparison_reason"] == "前日账本缺失"
     targets = market.strategy("table=targets&date=2026-12-11")
     assert targets["status"] == "available" and targets["rows"] == []
+
+
+def test_internal_pool_check_preserves_public_pagination(source, monkeypatch):
+    size = market._PAGE_SIZE + 1
+    parts = pd.DataFrame({"date": [DAYS[-1]] * size, "stock": [f"{600000 + i}.SH" for i in range(size)],
+                          "score": [.7] * size, "signal_eligible": [True] * size})
+    monkeypatch.setattr(market, "_decision", lambda _s, _a, table, day:
+                        parts.loc[parts.date.eq(day)] if table == "score_components" else None)
+    query = "table=candidates&date=2026-12-11"
+    first = market.strategy(query)
+    second = market.strategy(query + "&page=2")
+    assert first["pagination"]["pages"] == 2 and len(second["rows"]) == 1
+    full = market.strategy(query, all_rows=True)
+    assert full["rows"] == first["rows"] + second["rows"]
+    with pytest.raises(latent_api.RouteError):
+        market.strategy(query + "&all_rows=true")
 
 
 def test_candidate_contributions_join_by_signal_day_and_symbol(source, monkeypatch):
     selected = pd.DataFrame({"date": [DAYS[-1]], "stock": ["600001.SH"], "score": [.8], "target_weight": [.1]})
     parts = selected[["date", "stock"]].assign(knn_rank=.7, rag_rank=.9, fallback_reason="")
-    monkeypatch.setattr(market, "_decision", lambda _s, _a, table, _d: parts if table == "score_components" else selected)
+    monkeypatch.setattr(market, "_decision", lambda _s, _a, table, day: parts.loc[parts.date.eq(day)]
+                        if table == "score_components" else selected.loc[selected.date.eq(day)])
     result = market.strategy("table=candidates&date=2026-12-11")
     assert result["rows"][0]["knn_rank"] == .7
     assert result["rows"][0]["rag_rank"] == .9
+    assert result["rows"][0]["rank"] is None
+
+
+def test_decision_shortlist_never_defines_daily_rank(source, monkeypatch):
+    shortlist = pd.DataFrame([dict(date=DAYS[-1], stock="600001.SH", industry="A01", score=.4,
+                                   qualified=True, score_rank=1, target_weight=.3)])
+    parts = pd.DataFrame([dict(date=DAYS[-1], stock="600001.SH", industry="A01", score=.4, signal_eligible=True),
+                          dict(date=DAYS[-1], stock="600002.SH", industry="A02", score=.9, signal_eligible=True)])
+    tables = {"decision_candidates": shortlist, "score_components": parts}
+    monkeypatch.setattr(market, "_decision", lambda _s, _a, table, day: tables.get(table) if day == DAYS[-1] else None)
+    detail = market.strategy("table=candidates&industry=A01")
+    assert detail["basis"] == "scores_only" and detail["rows"][0]["rank"] == 2
+    assert market.strategy("table=targets")["rows"][0]["target_weight"] == .3
+    del tables["score_components"]
+    limited = market.strategy("table=candidates")
+    assert limited["basis"] == "shortlist_only" and limited["rows"][0]["rank"] is None
+    assert "全池" in limited["rows"][0]["comparison_reason"]
 
 
 def test_invalid_account_or_fold_never_silently_falls_back(source):
@@ -202,7 +294,7 @@ def test_context_route_and_catalog_reject_duplicate_filters(source):
 
 
 def test_rag_run_links_back_to_rag_route(source):
-    result = market.context()
+    result = market.context("selection=research_best")
     assert "rag_run=sealed-run" in result["strategy"]["backtest_url"]
     assert result["strategy"]["lifecycle_status"] == "research_candidate"
 
@@ -292,7 +384,8 @@ def test_candidate_true_rag_case_evidence_is_not_discarded(source, monkeypatch):
     parts = pd.DataFrame({"date": [DAYS[-1]], "stock": ["600001.SH"], "score": [.8],
                           "rag_neighbors": [20], "rag_case_ids": [["case-1", "case-2"]],
                           "rag_latest_label_end": ["2026-12-08"]})
-    monkeypatch.setattr(market, "_decision", lambda _s, _a, table, _d: parts if table == "score_components" else None)
+    monkeypatch.setattr(market, "_decision", lambda _s, _a, table, day: parts.loc[parts.date.eq(day)]
+                        if table == "score_components" else None)
     result = market.strategy("table=candidates&date=2026-12-11")
     assert result["rows"][0]["rag_neighbors"] == 20
     assert result["rows"][0]["rag_case_ids"] == ["case-1", "case-2"]

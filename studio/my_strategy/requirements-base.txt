@@ -1,6 +1,7 @@
 akshare
 baostock
 pandas
+openpyxl
 numpy
 matplotlib
 pyyaml

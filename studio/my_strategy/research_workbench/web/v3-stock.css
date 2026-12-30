@@ -1,0 +1,317 @@
+#vx-stock {
+  font-variant-numeric: tabular-nums;
+}
+#vx-stock [id^="vx-"] {
+  scroll-margin-top: 12px;
+}
+.vx-toolbar h2 small,
+.vx-strip strong small {
+  display: inline;
+  font-weight: 400;
+}
+.vx-toolbar {
+  display: grid;
+  gap: 12px;
+}
+.vx-toolbar .bar {
+  gap: 10px;
+}
+#vx-search,
+.vx-links,
+.vx-picker {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+#vx-stock input[type="date"] {
+  min-width: 0;
+  width: 150px;
+}
+#vx-search input {
+  width: 200px;
+}
+.vx-links button,
+.vx-day {
+  border: 0;
+  background: none;
+  color: var(--main);
+  padding: 3px 6px;
+}
+.vx-links button:hover,
+.vx-day:hover {
+  background: var(--soft);
+}
+.vx-strip {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  padding-top: 13px;
+  border-top: 1px solid var(--edge);
+  gap: 10px;
+}
+.vx-strip > div {
+  min-width: 0;
+}
+.vx-strip strong {
+  display: block;
+  font-size: clamp(18px, 1.5vw, 25px);
+  margin: 2px 0;
+  white-space: nowrap;
+}
+.vx-strip > div:nth-child(2) strong {
+  color: var(--main);
+}
+.vx-strip small {
+  font-size: 12px;
+  line-height: 1.5;
+}
+.vx-legend label {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+  font-size: 13px;
+  cursor: pointer;
+}
+.vx-legend input {
+  margin: 0;
+}
+.vx-legend b {
+  min-width: 44px;
+}
+.vx-picker {
+  justify-content: space-between;
+  margin: 6px 0 10px;
+}
+.vx-slider {
+  flex: 1;
+  min-width: 110px;
+  cursor: pointer;
+  accent-color: var(--main);
+}
+.vx-graph {
+  overflow: auto;
+}
+#vx-stock .vx-plot {
+  width: 100%;
+  display: block;
+  cursor: crosshair;
+}
+#vx-stock .vx-plot text {
+  font-size: 11px;
+  fill: var(--muted);
+}
+#vx-day-index {
+  color: var(--muted);
+  font-size: 12px;
+  margin-left: 5px;
+  font-weight: 500;
+}
+.vx-switch,
+.vx-subhead,
+.vx-caption {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px 12px;
+  justify-content: space-between;
+}
+.vx-switch {
+  justify-content: flex-start;
+  border-top: 1px solid var(--edge);
+  padding-top: 12px;
+  margin: 8px 0;
+  gap: 5px;
+}
+.vx-switch button {
+  font-size: 13px;
+  padding: 6px 10px;
+  border-color: transparent;
+  background: none;
+  color: var(--muted);
+}
+.vx-switch button[aria-pressed="true"] {
+  font-weight: 650;
+  color: var(--main);
+  background: var(--soft);
+}
+.vx-switch a {
+  margin-left: auto;
+  font-size: 13px;
+}
+.vx-subhead {
+  margin-bottom: 4px;
+}
+.vx-subhead select {
+  font-size: 12px;
+  padding: 4px 6px;
+}
+.vx-subhead .vx-legend i {
+  width: 11px;
+  height: 11px;
+  border-radius: 2px;
+}
+.vx-caption {
+  padding: 3px 0 8px;
+  border-bottom: 1px solid var(--edge);
+  font-size: 12px;
+}
+.vx-caption b {
+  color: var(--main);
+}
+#vx-daily tr:has([aria-current="date"]) td {
+  background: var(--soft);
+}
+#vx-stock details {
+  margin-top: 8px;
+}
+#vx-stock summary {
+  color: var(--main);
+  cursor: pointer;
+  font-weight: 600;
+  padding: 6px 0;
+}
+.vx-calc {
+  padding: 10px 12px;
+  background: var(--wash);
+  border-radius: 6px;
+  margin: 8px 0;
+}
+.vx-contribution {
+  min-width: 96px;
+  position: relative;
+  isolation: isolate;
+}
+.vx-contribution i {
+  z-index: -1;
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: 3px;
+  background: var(--soft);
+  border-right: 2px solid var(--main);
+}
+#vx-replay {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  align-items: end;
+  margin: 15px 0;
+}
+#vx-replay label {
+  display: grid;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--muted);
+  min-width: 0;
+}
+#vx-replay input,
+#vx-replay select,
+#vx-replay input[type="date"] {
+  width: 100%;
+  min-width: 0;
+  color: var(--ink);
+  height: 39px;
+}
+#vx-replay button {
+  height: 39px;
+}
+#vx-features .rule b,
+#vx-stock details .rule b {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+#vx-stock .tbl {
+  margin: 6px 0 12px;
+}
+#vx-result {
+  overflow-wrap: anywhere;
+}
+@media (max-width: 1140px) {
+  .vx-strip {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@media (max-width: 760px) {
+  #vx-stock section {
+    padding: 13px;
+  }
+  .vx-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  #vx-replay {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  #vx-stock input[type="date"] {
+    width: 135px;
+    font-size: 13px;
+    padding-inline: 6px;
+  }
+  #vx-stock #vx-replay input[type="date"] {
+    width: 100%;
+  }
+  #vx-window {
+    gap: 4px;
+  }
+  #vx-stock .toolbar {
+    gap: 6px;
+  }
+  #vx-stock .vx-slider {
+    flex-basis: 100%;
+  }
+  .vx-legend {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    width: 100%;
+  }
+  .vx-legend label {
+    font-size: 12px;
+  }
+  .vx-legend b {
+    margin-left: auto;
+  }
+  .vx-switch {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 3px;
+  }
+  .vx-switch button,
+  .vx-switch a {
+    text-align: center;
+    font-size: 12px;
+    padding: 6px 0;
+    margin: 0;
+  }
+  #vx-stock .vx-subhead .vx-legend {
+    display: grid;
+    font-variant-numeric: tabular-nums;
+  }
+  #vx-stock .vx-plot text {
+    font-size: 14px;
+  }
+  #vx-stock .vx-picker button {
+    font-size: 12px;
+    padding-inline: 4px;
+  }
+  #vx-stock .vx-picker .toolbar {
+    display: grid;
+    grid-template-columns: auto minmax(98px, 1fr) auto auto;
+    width: 100%;
+    gap: 4px;
+  }
+  #vx-stock .vx-picker input[type="date"] {
+    width: 100%;
+    font-size: 12px;
+    padding-inline: 3px;
+  }
+  #vx-stock .metric {
+    padding: 0 14px;
+  }
+  #vx-stock section .metrics {
+    margin-inline: -12px;
+  }
+  #vx-search input {
+    width: min(183px, 54vw);
+  }
+  #vx-stock .rule {
+    flex-wrap: wrap;
+  }
+}

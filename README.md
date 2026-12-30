@@ -1,12 +1,14 @@
-# KHQuant Studio v2.0.0
+# KHQuant Studio v3.0
 
-[下载 v2.0.0](https://github.com/zhaozhenxiong/CKHquant_studio/releases/tag/v2.0.0) · [工作台源码](studio/) · [安装与数据接入](studio/INSTALL_NATIVE.md) · [发行说明](studio/RELEASE_NOTES.md) · [验证记录](studio/RELEASE_VALIDATION.md)
+面向 A 股研究的本地工作台。选定一个交易日，可以沿着策略权益、当日选股、持仓变化和个股评分复核一次决策。V3 支持 14 条策略和三档交易成本，回放与模拟账户分开记录。
 
-当前版提供 KNN、多模态和历史案例 RAG 的联合研究、四批轮动与调仓成本比较、策略回测与可视化账本，以及市场和个股工作台。发行包不含私有行情、模型、账户和历史运行数据。
+[下载 v3.0](https://github.com/zhaozhenxiong/CKHquant_studio/releases/tag/v3.0) · [安装与数据接入](studio/INSTALL_NATIVE.md) · [版本变化](studio/RELEASE_NOTES.md) · [验证记录](studio/RELEASE_VALIDATION.md)
 
-## 安装 v2.0.0
+## 先看只读演示
 
-下载独立的 **KHQuant-2.0.0.zip** 并解压到新目录。若使用本仓库，先进入 **`studio/`**。在有 `pyproject.toml` 的 v2 目录打开 PowerShell，使用 Python 3.12 执行以下命令。
+下载 **KHQuant-3.0.0.zip** 并解压，或在 Git 仓库中进入 `studio/`。
+
+在包含 `pyproject.toml` 的目录用 PowerShell 执行。请使用独立的 Python 3.12 环境，首次安装需要联网下载 PyTorch 等依赖。
 
 ```powershell
 py -3.12 -m venv .venv
@@ -14,9 +16,22 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\khquant-studio.exe demo
 ```
 
-在浏览器打开 [只读演示](http://127.0.0.1:8126/)。演示使用合成行情和模拟日历。真实数据配置和 8124 的启动方法见 [安装指南](studio/INSTALL_NATIVE.md)。
+打开 [策略复盘](http://127.0.0.1:8126/#recap)。在权益图中选择一天，查看当日排名与仓位，再点击股票查看评分、排名、因子贡献和 K 线。按 Ctrl+C 退出。
 
-**版本隔离**　仓库根目录的原有安装脚本和 `app/` 继续用于 [v1.1.0](https://github.com/zhaozhenxiong/CKHquant_studio/releases/tag/v1.1.0)。两版都使用 `my_strategy`，请分开安装和保存数据。
+演示在本机临时生成 8 只虚构证券和 112 个模拟交易日。演示中的 V3-14 权重、评分、基准与盈亏均为界面示例。演示不训练模型、不调度更新、不连接个人账户。
+
+## 使用研究环境
+
+发行包包含研究引擎、前端、运行配置与测试。真实研究需自备有权使用的行情、完整交易日历和对应研究输入。完整 V3 页面由有效的本地 V3 注册状态与日结快照启用。只导入日线时，工作台使用兼容入口。请先按安装指南用副本在只读模式核对版本和数据。
+
+- **策略复盘**可比较独立模拟权益、沪深 300、超额收益与回撤，逐日查看成交、费用、持仓和收益归因。
+- **每日选股**按当日评分展示综合排名、专家分、风险限制和假设调仓。最新日可切换到当前模拟持仓进行试算。正式模拟计划保留原调仓节奏。
+- **个股分析**联动全池及行业排名、KNN、多模态、RAG、动态权重、因子贡献、评分动量和名次变化。
+- **事后验证**单独检查 1、5、10、20 个交易日的分组毛收益和专家表现。未成熟窗口留空。
+
+[浏览 v3.0 源码](studio/) · [上一版 v2.0.0](https://github.com/zhaozhenxiong/CKHquant_studio/releases/tag/v2.0.0) · [1.x 发布页](https://github.com/zhaozhenxiong/CKHquant_studio/releases/tag/v1.1.0)
+
+仓库根目录的安装器及 `app/` 适用于 1.x。安装 v3.0 请进入 `studio/` 或使用独立发行包。各版请分开安装、分开保存数据。
 
 ---
 

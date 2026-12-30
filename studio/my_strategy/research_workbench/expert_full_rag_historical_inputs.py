@@ -27,11 +27,13 @@ def _release(source, model):
                if model["kind"] == "expert_hybrid_tuned_fallback" else base)
     if not release or release["release_id"] != model["release_id"]:
         raise ValueError("找不到历史复算所绑定的专家现任版本。")
-    if any(release.get(key) != model[key] for key in ("model_id", "model_version", "portfolio") if key in model):
-        raise ValueError("历史复算的现任身份或仓位已与封存选择不同。")
+    version = release.get("model_version") or release.get("fallback_manifest_sha256")
+    if (any(release.get(key) != model[key] for key in ("model_id", "portfolio") if key in model)
+            or ("model_version" in model and model["model_version"] != version)):
+        raise ValueError("原生现任身份或仓位已与封存选择不同。")
     blend = release.get("blend_policy") or {}
-    if blend and blend["knn_weight_pct"] != model["params"]["knn_weight_pct"]:
-        raise ValueError("历史复算的现任专家权重已与封存选择不同。")
+    if blend.get("knn_weight_pct", 60) != model["params"]["knn_weight_pct"]:
+        raise ValueError("原生现任专家权重已与封存选择不同。")
     return release
 
 

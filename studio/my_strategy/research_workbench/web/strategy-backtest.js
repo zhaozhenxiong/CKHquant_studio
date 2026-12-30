@@ -50,14 +50,30 @@
   const ledgerStatus = $("#strategy-ledger-status");
   const ledgerRows = $("#strategy-ledger-rows");
   const ledgerPager = $("#strategy-ledger-pager");
-  const colors = { full_pool: "#0d6251", watchlist: "#745485", candidate: "#0d6251", baseline: "#a15e21", benchmark: "#536b82" };
+  const colors = {};
+  function chartTheme() {
+    const dark = document.documentElement.dataset.theme === "dark";
+    Object.assign(colors, dark
+      ? { full_pool: "#5edac3", watchlist: "#c7b1f2", candidate: "#5edac3", baseline: "#f3ca7c", benchmark: "#95b6e8",
+          fixed: "#ea9eac", flexible: "#66c5fa", hybrid: "#faa77b" }
+      : { full_pool: "#0d6251", watchlist: "#745485", candidate: "#0d6251", baseline: "#a15e21", benchmark: "#536b82",
+          fixed: "#b22952", flexible: "#1469c4", hybrid: "#c44312" });
+    const css = getComputedStyle(document.documentElement);
+    const grid = { color: css.getPropertyValue("--rule").trim() };
+    return {
+      layout: { background: { color: css.getPropertyValue("--surface").trim() }, textColor: css.getPropertyValue("--muted").trim(), attributionLogo: false },
+      grid: { vertLines: grid, horzLines: grid }, rightPriceScale: { borderColor: grid.color }, timeScale: { borderColor: grid.color },
+    };
+  }
+  chartTheme();
   const names = { full_pool: "全池", candidate: "RAG 全池", baseline: "同池基线", watchlist: "关注股", benchmark: "沪深 300" };
   const labels = { daily: "日账本", orders: "订单", trades: "成交", positions: "持仓" };
   const orderLabels = { filled: "成交", partial: "部分成交", rejected: "拒单", pretrade_rejected: "下单前拦截" };
   const actionLabels = { BUY: "买入", ADD: "加仓", REDUCE: "减仓", SELL: "卖出" };
   const reasons = { no_previous_session_liquidity: "缺少前一交易日流动性", liquidity_below_lot: "流动性不足一手",
     position_limit: "已达持仓数量上限", concentration: "已达集中度上限", cash_buffer: "可用现金不足",
-    delisted: "已退市", suspended: "停牌", no_open: "缺少开盘价", limit_up: "涨停无法买入", limit_down: "跌停无法卖出" };
+    delisted: "已退市", suspended: "停牌", no_open: "缺少开盘价", limit_up: "涨停无法买入", limit_down: "跌停无法卖出",
+    replacement_not_sold: "配对卖单未完全成交", unverified_market_status: "交易状态未核验" };
   const watchKey = "khquant.strategy.watchlist.v1";
   const ragWatchKey = "khquant.strategy.rag-watchlist.v1";
   const ragDateKey = "khquant.strategy.rag-dates.v1";
@@ -75,9 +91,9 @@
   const local = { model: null, job: null, rendered: "", portfolioRun: "", pending: false, importing: false, timer: null, request: 0, search: 0, searchTimer: null,
     matches: [], highlighted: -1, chart: null, series: [], dates: [], readoutDay: "", initialized: false,
     candidatePending: false, candidateRequest: 0, pinned: false, report: null, activityEvidence: null,
-    dirty: false, synchronizing: false, datePreview: null, dateRequest: 0, dateTimer: null,
+    dirty: false, synchronizing: false, datePreview: null, dateRequest: 0, dateTimer: null, manualEnd: false,
     archiveKey: "", productionTimer: null, ragView: false, ragConfig: null, ragResult: "", ragDirty: false, ragFormKey: "",
-    ragDates: {}, expertFormValues: null, pollFailures: 0, displayedRag: null, selection: "research_best" };
+    ragDates: {}, expertFormValues: null, pollFailures: 0, displayedRag: null, selection: "production" };
   const activityView = { run: "", refresh: 0, page: 1, pages: 1, afterLast: false };
   const holdingsView = { run: "", refresh: 0 };
   const ledgerView = { source: null, refresh: 0, table: "daily", page: 1 };
@@ -87,6 +103,7 @@
 
   function markDirty() {
     if (local.synchronizing) return;
+    saveDraft();
     if (local.ragConfig) local.ragDirty = true;
     if ((!local.rendered || !local.report) && !local.ragResult) return;
     local.dirty = true;
@@ -118,15 +135,61 @@
   }
 
   const expertWatchlist = savedWatchlist(watchKey);
-  let watchlist = expertWatchlist;
+  let watchlist = new Map(expertWatchlist);
+  window.KHIntentSources ||= {};
+  window.KHIntentSources.watchlist = () => [...watchlist.values()];
   const inRagScope = (symbol) => !local.ragConfig || local.ragConfig.pool.has(symbol);
+  const draftFields = ["start","end","cost","initial_cash","commission_bps","slippage_bps","sector_provider"];
+  const baseFields = () => Object.fromEntries(draftFields.map(name=>[name,input(name).value]));
+  const defaultFields = baseFields();
+  let draftKey = "", excludedRag = [];
 
-  function updateWatchlist(message, { dirty = false, persist = true } = {}) {
-    if (persist) writeStorage("localStorage", local.ragConfig ? ragWatchKey : watchKey, [...watchlist.values()]);
-    clear.disabled = !watchlist.size || local.importing;
+  function saveDraft() {
+    if (!draftKey || form.hidden) return;
+    writeStorage("sessionStorage",draftKey,{
+      fields:{...baseFields(), rebalance:readRotation()}, entries:[...watchlist.values(),...excludedRag], bulk:bulk.value, manualEnd:local.manualEnd,
+      trend:$("#strategy-supertrend").checked, filter:$("#strategy-static-name-filter").checked,
+    });
+  }
+
+  function draftFor(id) {
+    draftKey = "khquant.strategy.draft.v1/"+id;
+    const saved = readStorage("sessionStorage",draftKey,null);
+    search.value = "";
+    closeSuggestions();
+    bulk.value = typeof saved?.bulk==="string" ? saved.bulk : "";
+    $("#strategy-paste").open=Boolean(bulk.value);
+    excludedRag = [];
+    if (!saved?.fields || !Array.isArray(saved.entries)) return null;
+    const entries = new Map(saved.entries.filter(x=>code.test(x?.symbol)).map(x=>[x.symbol,x]));
+    return {...saved,entries};
+  }
+
+  function expertDraft(id, defaults) {
+    const saved=draftFor("expert/"+id);
+    local.manualEnd=Boolean(saved?.fields.end && saved.manualEnd!==false);
+    for(const name of draftFields) input(name).value=saved?.fields[name] ?? defaults[name];
+    watchlist=saved?.entries || new Map(expertWatchlist);
+    updateWatchlist();
+    $("#strategy-supertrend").checked=Boolean(saved?.trend);
+    $("#strategy-static-name-filter").checked=Boolean(saved?.filter)&&!$("#strategy-static-name-filter").disabled;
+    local.initialized=Boolean(input("start").value && input("end").value);
+  }
+
+  function updateWatchlist(message, { dirty = false } = {}) {
+    // Reading an archive, clearing search or changing models must not replace the user's default draft.
+    if (dirty && draftKey && followsProduction(backtestRoute())) {
+      if (!local.ragConfig) {
+        expertWatchlist.clear();
+        for (const [key,value] of watchlist) expertWatchlist.set(key,value);
+      }
+      writeStorage("localStorage", local.ragConfig ? ragWatchKey : watchKey, [...watchlist.values(),...excludedRag]);
+    }
+    clear.disabled = !(watchlist.size || excludedRag.length) || local.importing;
     chips.hidden = !watchlist.size;
     chips.innerHTML = [...watchlist.values()].map(({ symbol, name }) => `<li><button type="button" class="strategy-chip" data-remove-symbol="${h(symbol)}" aria-label="移除 ${h(symbol)}"><strong>${h(symbol)}</strong>${name ? `<span>${h(name)}</span>` : ""}<span aria-hidden="true">×</span></button></li>`).join("");
-    watchStatus.textContent = message || (watchlist.size ? `已选 ${count(watchlist.size)} 只。回测时同时生成关注股账户。` : "空名单时运行全池。");
+    watchStatus.textContent = message || (watchlist.size ? `已选 ${count(watchlist.size)} 只。回测时同时生成关注股账户。` :
+      excludedRag.length ? "名单全部在固定池外。请补充池内股票，或明确清空名单后运行全池。" : "空名单时运行全池。");
     staticNameControl();
     if (dirty) markDirty();
   }
@@ -202,12 +265,18 @@
     const button = event.target.closest("[data-remove-symbol]");
     if (button && watchlist.delete(button.dataset.removeSymbol)) { updateWatchlist("", { dirty: true }); search.focus(); }
   });
-  clear.addEventListener("click", () => { watchlist.clear(); updateWatchlist("", { dirty: true }); search.focus(); });
+  clear.addEventListener("click", () => {
+    watchlist.clear();
+    excludedRag=[];
+    if(local.ragConfig)showRagScope();
+    updateWatchlist("", { dirty: true }); search.focus();
+  });
 
   bulkAdd.addEventListener("click", async () => {
     const tokens = [...new Set(bulk.value.toUpperCase().split(/[\s,，、;；]+/).filter(Boolean))];
     if (!tokens.length) { watchStatus.textContent = "请粘贴股票代码。"; return; }
     local.importing = true;
+    const scope=watchlist;
     bulkAdd.disabled = true;
     clear.disabled = true;
     controls();
@@ -225,6 +294,7 @@
             return { token, found: matches.length === 1 ? matches[0] : null };
           } catch { return { token }; }
         }));
+        if(scope!==watchlist)return;
         for (const { token, found } of batch) {
           if (!found) { unresolved.push(token); continue; }
           if (!inRagScope(found.symbol)) { excluded.push(token); continue; }
@@ -240,7 +310,7 @@
     } finally {
       local.importing = false;
       bulkAdd.disabled = false;
-      clear.disabled = !watchlist.size;
+      clear.disabled = !(watchlist.size || excludedRag.length);
       controls();
     }
   });
@@ -273,9 +343,25 @@
     return body;
   }
 
+  function productionDates(through) {
+    const model = local.model;
+    if (local.selection !== "production" || !followsProduction(backtestRoute()) ||
+        model?.kind !== "expert" || local.ragConfig || page.hidden) return false;
+    const verified = isoDay.test(through) ? through : "";
+    const facts = $("#strategy-model").querySelector(".model-facts");
+    if (facts) facts.innerHTML = metricItems([["可回测至",verified || "待核验"],["原始冻结截止",model.as_of || "未知"]]);
+    $("#strategy-date-note").textContent = "行情最新 " + (state.overviewError ? "读取失败" : state.overview?.data?.latest_date || "未知")
+      + "。原始冻结版本保留，收盘核验后自动续接。" + (local.manualEnd ? "已保留手选结束日期。" : "");
+    if (!verified || local.manualEnd || local.pending || active(local.job) || local.rendered ||
+        input("end").value === verified || input("start").value > verified) return false;
+    input("end").value = verified;
+    return true;
+  }
+
   function checkDates() {
     const request = ++local.dateRequest;
     clearTimeout(local.dateTimer);
+    if (adaptiveRoute()) return;
     local.datePreview = null;
     useCoverage.hidden = true;
     const start = input("start").value;
@@ -303,6 +389,15 @@
         if (request !== local.dateRequest) return;
         local.datePreview = checked;
         const supported = checked.supported;
+        if (supported && followsProduction(backtestRoute())) bindDateFields(supported);
+        if (!active(local.job) && !local.pending && !local.rendered) {
+          feedback.textContent = checked.status !== "ready" ? checked.message :
+            readOnlyPreview ? "日期已核验，请在 8124 运行回测。" : "日期已核验，可运行回测。";
+        }
+        if (productionDates(supported?.end)) {
+          checkDates();
+          return;
+        }
         const interval = checked.effective;
         coverageNote.textContent = [
           checked.message,
@@ -312,7 +407,11 @@
         useCoverage.hidden = !checked.suggestion;
         if (checked.suggestion) useCoverage.textContent = `采用 ${checked.suggestion.start} 至 ${checked.suggestion.end}`;
       } catch (error) {
-        if (request === local.dateRequest) coverageNote.textContent = error.message;
+        if (request === local.dateRequest) {
+          productionDates(null);
+          coverageNote.textContent = error.message;
+          if (!active(local.job) && !local.pending) feedback.textContent = "日期核验失败，请核对数据覆盖。";
+        }
       } finally {
         if (request === local.dateRequest) controls();
       }
@@ -378,6 +477,7 @@
     if (!suggestion) return;
     for (const name of ["start", "end"]) {
       if (input(name).value === suggestion[name]) continue;
+      if (name === "end") local.manualEnd = true;
       input(name).value = suggestion[name];
       rememberRagDate(name);
     }
@@ -451,7 +551,16 @@
     return null;
   }
 
+  document.addEventListener("khquant:theme", () => {
+    const theme = chartTheme();
+    if (!local.chart) return;
+    local.chart.applyOptions(theme);
+    for (const item of local.series) item.line?.applyOptions({ color: colors[item.id] });
+    chartReadout(local.readoutDay);
+  });
+
   function renderChart(performance, evidence) {
+    $("#rotation-chart-note")?.remove();
     local.chart?.remove();
     local.chart = null;
     local.series = arr(performance?.series).filter(({ id }) => Object.hasOwn(colors, id)).map(({ id, label, points }) => {
@@ -467,11 +576,7 @@
     }
     scrub.max = String(local.dates.length - 1);
     if (window.LightweightCharts) {
-      const chart = window.LightweightCharts.createChart(chartNode, {
-        autoSize: true, layout: { background: { color: "#fcfdfa" }, textColor: "#566760", attributionLogo: false },
-        grid: { vertLines: { color: "#edf1ee" }, horzLines: { color: "#e7ede8" } },
-        rightPriceScale: { borderColor: "#d5ded8" }, timeScale: { borderColor: "#d5ded8" },
-      });
+      const chart = window.LightweightCharts.createChart(chartNode, { autoSize: true, ...chartTheme() });
       for (const item of local.series) {
         const { id, byDay } = item;
         const line = chart.addLineSeries({ color: colors[id], lineWidth: id === "benchmark" ? 1 : 2,
@@ -533,11 +638,11 @@
 
   scrub.addEventListener("input", () => chartReadout(local.dates[Number(scrub.value)]));
 
-  function selectChartDay(day) {
+  function selectChartDay(day, account) {
     if (!local.dates.includes(day)) return;
     chartReadout(day);
     if (!local.chart) return;
-    const item = local.series.find(({ id, byDay }) => id !== "benchmark" && byDay.has(day));
+    const item = local.series.find(({ id, byDay }) => (account ? id === account : id !== "benchmark") && byDay.has(day));
     if (!item?.line) return;
     const scale = local.chart.timeScale();
     const range = scale.getVisibleRange();
@@ -662,6 +767,8 @@
     holdingsPanel.hidden = !namesInRun.length;
     if (holdingsPanel.hidden) return;
     holdingsAccount.replaceChildren(...namesInRun.map((id) => option(id, names[id])));
+    const account = source?.focus?.account || backtestRoute().get("account");
+    if (namesInRun.includes(account)) holdingsAccount.value = account;
     $("#strategy-holdings-state").textContent = "历史研究";
     $("#strategy-holdings-summary").replaceChildren();
     $("#strategy-holdings-advice").replaceChildren();
@@ -891,6 +998,8 @@
     if (activity.hidden) return;
     activityForm.reset();
     activityField("account").replaceChildren(...namesInRun.map((id) => option(id, names[id])));
+    const account = source?.focus?.account || backtestRoute().get("account");
+    if (namesInRun.includes(account)) activityField("account").value = account;
     activityField("month").replaceChildren(option("", "所有月份"));
     $("#strategy-activity-summary").replaceChildren();
     $("#strategy-activity-diagnosis").replaceChildren();
@@ -999,8 +1108,10 @@
     if (ledger.hidden) return;
     ledgerForm.reset();
     ledgerField("account").replaceChildren(...available.map((id) => option(id, names[id])));
+    if (source.focus?.account) ledgerField("account").value = source.focus.account;
     ledgerField("date").min = source.start || "";
     ledgerField("date").max = source.end || "";
+    ledgerField("date").value = source.focus?.date || "";
     setLedgerTable("daily");
   }
 
@@ -1085,13 +1196,18 @@
         if (value !== undefined && value !== null && input(name)) input(name).value = String(value);
       }
       const previous = new Map(watchlist);
-      watchlist.clear();
+      watchlist = new Map();
       for (const symbol of arr(source.symbols)) {
         if (code.test(symbol)) watchlist.set(symbol, previous.get(symbol) || { symbol, name: "" });
       }
+      const saved=draftFor("archive/"+currentRun());
+      if(saved){
+        for(const name of draftFields)input(name).value=saved.fields[name]??input(name).value;
+        watchlist=saved.entries;
+      }
       updateWatchlist();
-      $("#strategy-static-name-filter").checked = Boolean(source.static_name_filter);
-      $("#strategy-supertrend").checked = Boolean(source.supertrend_filter);
+      $("#strategy-static-name-filter").checked = Boolean(saved?.filter ?? source.static_name_filter);
+      $("#strategy-supertrend").checked = Boolean(saved?.trend ?? source.supertrend_filter);
     } finally {
       local.synchronizing = false;
     }
@@ -1113,6 +1229,7 @@
 
   function render(report, run, parent = null) {
     const portfolioRun = parent?.parent_run_id || run;
+    const { account, date, industry, view } = locationContext(report);
     syncArchiveForm(report);
     local.report = report;
     local.portfolioRun = portfolioRun;
@@ -1196,26 +1313,35 @@
     showActivity(portfolioRun, accounts);
     showHoldings(portfolioRun, accounts);
     local.rendered = run;
+    if(readStorage("sessionStorage",draftKey,null)?.fields)markDirty();
     showCandidates(report, run);
-    const { date, industry, view } = locationContext();
-    if (date) selectChartDay(date);
+    if (date) selectChartDay(date, account);
     window.SectorResonance?.show(portfolioRun, accounts, report, { date, industry, view });
-    publishMarketSelection("full_pool");
+    publishMarketSelection(account || "full_pool", true);
   }
 
-  function publishMarketSelection(account) {
-    if (page.hidden || local.dirty) return;
+  function publishMarketSelection(account, onRender = false) {
+    if (page.hidden || local.dirty || local.ragDirty) return;
+    const route = new URLSearchParams(location.hash.split("?")[1]);
+    // Inspecting the daily report must not freeze tomorrow's market to today's ledger.
+    if (onRender && (route.has("report_run") || route.get("rag_run")?.includes("-close-ledger-"))) return;
+    const pinned = ["rag_model", "rag_run", "run", "source_run", "model_version", "package_id", "strategy"].some((key) => route.has(key));
+    if (onRender && !pinned) {
+      const previous = window.StrategySelection?.read?.();
+      if (!route.has("selection") && previous && !previous.follow_alias && (previous.run || previous.model_id)) return;
+      window.StrategySelection?.publish({ source_type: "archive", selection: local.selection, follow_alias: true });
+      return;
+    }
     const rag = local.displayedRag;
     if (rag) {
-      const route = new URLSearchParams(location.hash.split("?")[1]);
-      const followAlias = rag.kind !== "configured_rag" && !["rag_model", "run", "package_id"].some((key) => route.has(key));
+      const followAlias = rag.kind !== "configured_rag" && !pinned;
       window.StrategySelection?.publish({ source_type: rag.kind === "configured_rag" ? "run" : "archive",
         kind: "rag", run: rag.kind === "configured_rag" ? rag.run_id : "", model_id: rag.model_id,
         package_id: rag.package_id || local.ragConfig?.package_id || "", selection: local.selection,
         follow_alias: followAlias, account: account || "candidate", cost: rag.cost, label: rag.label });
     } else if (local.report && local.portfolioRun) {
       window.StrategySelection?.publish({ source_type: "run", kind: "legacy", run: local.portfolioRun,
-        selection: local.selection, package_id: local.report.source?.package_id || "",
+        selection: local.selection, follow_alias: false, package_id: local.report.source?.package_id || "",
         account: account || "full_pool", cost: local.report.source?.cost || "normal",
         label: local.report.source?.label || "混合策略回测" });
     }
@@ -1223,10 +1349,18 @@
 
   function resultFor(run) { return `/api/expert/replays/${encodeURIComponent(run)}`; }
   function currentRun() { return new URLSearchParams(location.hash.split("?")[1]).get("run"); }
-  function locationContext() {
+  function locationContext(report = local.report) {
     const params = new URLSearchParams(location.hash.split("?")[1]);
     const date = params.get("date");
-    return { date: arr(local.report?.actual_window?.dates).includes(date) ? date : "", industry: params.get("industry") || "",
+    const account = params.get("account");
+    if (["account", "date", "cost"].some((key) => params.getAll(key).length > 1)
+        || params.has("cost") && params.get("cost") !== report.source?.cost) {
+      throw new RangeError("回测链接参数重复或成本与账本不一致。");
+    }
+    if (account !== null && account !== "full_pool" && !(account === "watchlist" && report.accounts?.watchlist)) {
+      throw new RangeError("该回测不含链接指定的账户。");
+    }
+    return { account, date: arr(report.actual_window?.dates).includes(date) ? date : "", industry: params.get("industry") || "",
       view: params.get("view") || "" };
   }
 
@@ -1307,14 +1441,18 @@
     if (!runKey.test(run)) return;
     if (local.rendered === run && local.portfolioRun === run) {
       if (request !== local.request || page.hidden) return;
-      if (local.dirty && local.report) render(local.report, run);
-      else if (local.report) {
-        const { date, industry, view } = locationContext();
-        selectChartDay(date || local.dates.at(-1));
+      if (local.report) {
+        const { account, date, industry, view } = locationContext();
+        if (account && (activityField("account").value !== account || holdingsAccount.value !== account)) {
+          showActivity(run, local.report.accounts || {});
+          showHoldings(run, local.report.accounts || {});
+          publishMarketSelection(account, true);
+        }
+        selectChartDay(date || local.dates.at(-1), account);
         window.SectorResonance?.show(run, local.report.accounts, local.report, { date, industry, view });
         focusEndOperations(run);
       }
-      feedback.textContent = "回测结果已就绪。";
+      feedback.textContent = local.dirty ? "已保留编辑的草稿，账本仍对应原回测。" : "回测结果已就绪。";
       return;
     }
     const report = archived || await api(resultFor(run));
@@ -1341,7 +1479,8 @@
     if (request === local.request && !page.hidden) {
       render(portfolio, run, parent);
       viewStatus.hidden = true;
-      feedback.textContent = local.dates.length ? "回测结果已就绪。" : "归档已读取，暂无可绘制净值。";
+      feedback.textContent = local.dirty ? "已保留编辑的草稿，账本仍对应原回测。"
+        : local.dates.length ? "回测结果已就绪。" : "归档已读取，暂无可绘制净值。";
     }
   }
 
@@ -1365,15 +1504,21 @@
     return new URLSearchParams(location.hash.split("?")[1]);
   }
 
+  function adaptiveRoute(route = backtestRoute()) {
+    return route.getAll("selection").includes("adaptive") || route.has("arm")
+      || route.getAll("run").some(id => id.includes("-adaptive-evolution-"));
+  }
+
   function followsProduction(route) {
-    return !["run", "source_run", "model_version", "rag_model", "rag_run", "strategy"].some((field) => route.has(field));
+    return !adaptiveRoute(route)
+      && !["run", "source_run", "model_version", "rag_model", "rag_run", "strategy"].some((field) => route.has(field));
   }
 
   function selectedAlias(route) {
     if (route.getAll("selection").length > 1) throw new Error("只能选择一个策略版本通道。");
-    const selection = route.get("selection") || "research_best";
+    const selection = route.get("selection") || "production";
     if (!["production", "research_best"].includes(selection)) throw new Error("策略版本选择无效。");
-    return selection;
+    return typeof window !== "undefined" && window.RoundWinner?.enabled ? "production" : selection;
   }
 
   function syncSelection(route, automatic) {
@@ -1384,8 +1529,13 @@
     expertOption.hidden = expertOption.disabled = local.selection !== "expert";
     modelSelection.value = local.selection;
     selectionPin.hidden = true;
+    describeSelection();
+  }
+
+  function describeSelection() {
     selectionNote.textContent = local.selection === "production"
-      ? "跟随已发布的生产策略。提交回测时锁定当时的模型与数据版本。"
+      ? window.RoundWinner?.enabled ? `跟随${window.RoundWinner.title}。每轮第一名通过数据和风险核验后接管，提交回测时锁定模型与数据版本。`
+        : "跟随已发布的生产策略。提交回测时锁定当时的模型与数据版本。"
       : local.selection === "research_best"
         ? "按同口径开发窗口选优。完整历史回放供诊断，独立确认后才可能晋升生产。"
         : local.selection === "expert" ? "当前使用来源专家自定义回测。提交时锁定专家与数据版本。"
@@ -1457,6 +1607,7 @@
       chartMonth.hidden = true;
       renderProgress(null);
     } else {
+      $("#strategy-rotation")?.remove();
       setup.before(performancePanel);
       chartNode.setAttribute("aria-label", "全池、关注股与基准净值对照图");
       form.querySelectorAll("[data-expert-only]").forEach((node) => { node.hidden = false; });
@@ -1466,17 +1617,112 @@
       for (const [name, value] of Object.entries(values)) input(name).value = value;
       for (const name of ["initial_cash", "commission_bps", "slippage_bps"]) input(name).removeAttribute("placeholder");
       local.initialized = Boolean(input("start").value && input("end").value);
-      watchlist = expertWatchlist;
+      watchlist = new Map(expertWatchlist);
       updateWatchlist();
     }
+  }
+
+  function showRagScope() {
+    const note = $("#strategy-rag-watch-scope");
+    note.hidden=false;
+    note.textContent = `关注股限于本模型固定的 ${count(local.ragConfig.scope_count)} 只股票。`+
+      (excludedRag.length ? " 此名单中超出股票池的代码未参与回测，原记录保留。"+excludedRag.map(x=>x.symbol).join("、") : "");
+  }
+
+  const rotationLabels = { fixed: "固定调仓", flexible: "灵活调仓", hybrid: "混合调仓" };
+  const rotationInputs = [
+    ["weak_days","普通确认天数",2,5], ["severe_days","严重确认天数",2,5], ["min_hold","最短持仓天数",1,252],
+    ["limit","每日最多换股",1,20], ["cooldown","冷却天数",0,252], ["gap","替代最低分差",0,1],
+    ["weak_score","普通分数上限",0,1], ["severe_score","严重分数上限",0,1], ["prior_fraction","前日入围比例",.001,1],
+    ["weak_rank","普通排名阈值",0,1], ["severe_rank","严重排名阈值",0,1],
+  ];
+  const rotationChecks = [["use_rank","同时核对排名"], ["use_severe","启用严重走弱"],
+    ["trend","同时核对价格走弱"], ["adaptive","按市场宽度调整确认天数"]];
+
+  function rotationRoute() {
+    const route = backtestRoute();
+    if (route.has("rag_run") || !route.has("rebalance")) return null;
+    const mode = route.get("rebalance");
+    const period = route.has("period") ? Number(route.get("period")) : undefined;
+    if (!Object.hasOwn(rotationLabels, mode) || period !== undefined &&
+        (!Number.isInteger(period) || period < 1 || period > 252)) throw new Error("调仓链接的模式或周期无效。");
+    let policy;
+    try { policy = JSON.parse(route.get("policy") || "{}"); }
+    catch { throw new Error("无法读取调仓参数。"); }
+    if (!policy || typeof policy !== "object" || Array.isArray(policy)) throw new Error("调仓参数格式无效。");
+    return {mode, period, policy, compare:route.get("compare")==="1", stress:route.get("stress")==="1"};
+  }
+
+  function readRotation() {
+    const base = local.ragConfig?.rebalance;
+    if (!base?.available || !input("rotation_mode")) return undefined;
+    const mode = input("rotation_mode").value;
+    const compare = input("rotation_compare").checked, stress = input("rotation_stress").checked;
+    if (mode === "follow") return {mode, compare, stress, version:base.version};
+    const policy = {};
+    for (const [key] of rotationInputs) policy[key] = Number(input("rot_"+key).value);
+    for (const [key] of rotationChecks) policy[key] = input("rot_"+key).checked;
+    return {mode, compare, stress, period:Number(input("rotation_period").value), policy};
+  }
+
+  function updateRotationNote() {
+    const selected = readRotation();
+    if (!selected) return;
+    const base = local.ragConfig.rebalance, follow = selected.mode === "follow";
+    const mode = follow ? base.applied : selected.mode;
+    const detail = $("#strategy-rotation details");
+    detail.hidden = follow || (mode === "fixed" && !selected.compare);
+    detail.querySelectorAll("input").forEach(node => { node.disabled = detail.hidden; });
+    input("rotation_period").disabled = follow || (mode === "flexible" && !selected.compare);
+    const p = follow ? base.policy : selected.policy;
+    const cycle = follow ? base.period : selected.period;
+    const text = mode === "flexible" ? "首日建仓信号，之后仅按走弱信号和空缺换仓。" :
+      `每 ${cycle} 个交易日定期调整。`;
+    $("#rotation-note").textContent = (follow ? "生效方案 · " : "本次模拟 · ") + rotationLabels[mode] + "。"+text+
+      (mode === "fixed" ? "" : `普通走弱连续 ${p.weak_days} 日${p.use_severe ? "、严重走弱连续 "+p.severe_days+" 日" : ""}确认，每日最多提前换 ${p.limit} 只。`)+
+      (follow ? " 仅跟随已启用的调仓规则，开发候选和并行观察不改变此设置。" : " 本次试算不更改正式调仓规则。")+
+      (selected.compare ? " 同一评分、资金和区间对照三种全池调仓方式。" : "");
+    const invalid = !detail.hidden && (p.severe_score > p.weak_score || (p.use_rank && p.severe_rank < p.weak_rank));
+    input("rotation_mode").setCustomValidity(invalid ? "严重分数上限应不高于普通上限，严重排名比例应不小于普通比例。" : "");
+  }
+
+  function bindRotation(base, saved) {
+    $("#strategy-rotation")?.remove();
+    if (!base) return;
+    const section = document.createElement("div");
+    section.id = "strategy-rotation";
+    section.className = "strategy-advanced";
+    $("#strategy-date-note").after(section);
+    if (!base.available) {
+      section.className = "strategy-note";
+      section.textContent = base.reason;
+      return;
+    }
+    const values = rotationRoute() || saved || {};
+    const policy = {...base.policy,...values.policy};
+    const check = (key, label, on) => `<label class="check-field strategy-note"><input name="${key}" type="checkbox" ${on ? "checked" : ""}>${label}</label>`;
+    section.innerHTML = `<div class="strategy-fields">
+      <label class="field">调仓方式<select name="rotation_mode"><option value="follow">跟随生效方案</option>
+      ${Object.entries(rotationLabels).map(([id,name])=>`<option value="${id}">${name}</option>`).join("")}</select></label>
+      <label class="field">定期周期（交易日）<input name="rotation_period" type="number" min="1" max="252" value="${h(values.period ?? base.period)}" required></label>
+      <div>${check("rotation_compare","三组对照",values.compare)}${check("rotation_stress","常规与双倍成本",values.stress)}</div>
+      </div><p class="strategy-note" id="rotation-note" role="status"></p>
+      <details><summary>调仓参数与替代条件</summary><div class="strategy-fields">
+      ${rotationInputs.map(([key,label,min,max])=>`<label class="field">${label}<input type="number" name="rot_${key}" required
+        min="${min}" max="${max}" step="${max===1 ? "any":"1"}" value="${h(policy[key])}"></label>`).join("")}
+      ${rotationChecks.map(([key,label])=>check("rot_"+key,label,policy[key])).join("")}</div>
+      <p class="strategy-note">低于分数上限，且排名落在相应比例之外时计数。0.3 表示前 30%。关注股只限制买入范围，排名和前日入围比例均按全池。仅对本次回测生效。</p></details>`;
+    input("rotation_mode").value = Object.hasOwn(rotationLabels, values.mode) ? values.mode : "follow";
+    updateRotationNote();
   }
 
   function bindRagForm(config, key, settings = null, archiveCostName = "") {
     const previous = local.ragConfig;
     const sameForm = local.ragFormKey === key && previous?.model_id === config.model_id;
     if (sameForm) {
-      if (!settings && archiveCostName) input("cost").value = archiveCostName;
+      if (!settings && archiveCostName && !local.ragDirty) input("cost").value = archiveCostName;
       local.ragConfig = { ...config, pool: previous.pool };
+      if (previous.rebalance?.version !== config.rebalance?.version) bindRotation(config.rebalance, settings?.rebalance || readRotation());
       if (settings || previous.end === config.end && previous.start === config.start
         && JSON.stringify(previous.coverage) === JSON.stringify(config.coverage)
         && JSON.stringify(previous.dates) === JSON.stringify(config.dates)) return;
@@ -1489,6 +1735,11 @@
       return;
     }
     local.ragFormKey = key;
+    const saved=draftFor("rag/"+key);
+    if(saved) {
+      settings={...saved.fields,symbols:[...saved.entries.keys()]};
+      local.ragDirty=true;
+    }
     const savedDates = key.startsWith("active/") ? readStorage("sessionStorage", ragDateKey, null) : null;
     local.ragDates = savedDates?.modelId === config.model_id ? (savedDates.values || {}) : {};
     local.ragConfig = { ...config, pool: new Set(arr(config.symbols).filter((symbol) => code.test(symbol))) };
@@ -1507,20 +1758,19 @@
         input(name).value = settings?.[name] ?? "";
         input(name).placeholder = defaults[name] ?? "";
       }
-      const ragWatchlist = savedWatchlist(ragWatchKey);
-      const selected = settings ? arr(settings.symbols).filter(inRagScope) : [...ragWatchlist.keys()].filter(inRagScope);
+      const ragWatchlist = saved?.entries || savedWatchlist(ragWatchKey);
+      const requested=settings ? arr(settings.symbols) : [...ragWatchlist.keys()];
+      const selected = requested.filter(inRagScope);
       watchlist = new Map(selected.map((symbol) => [symbol, ragWatchlist.get(symbol) || { symbol, name: "" }]));
-      updateWatchlist(null, { persist: false });
-      const excluded = [...expertWatchlist.keys()].filter((symbol) => !inRagScope(symbol));
-      const note = $("#strategy-rag-watch-scope");
-      note.hidden = false;
-      note.textContent = `关注股限于本模型固定的 ${count(config.scope_count)} 只股票。` + (excluded.length
-        ? ` 原专家关注股中超出此池的代码为 ${excluded.slice(0, 8).join("、")}${excluded.length > 8 ? `等 ${excluded.length} 只` : ""}。` : "");
+      excludedRag=requested.filter(symbol=>!inRagScope(symbol)).map(symbol=>ragWatchlist.get(symbol)||{symbol,name:""});
+      updateWatchlist();
+      showRagScope();
       const portfolio = config.portfolio || {};
+      bindRotation(config.rebalance, settings?.rebalance);
       $("#strategy-date-note").textContent = `固定 ${count(config.scope_count)} 股。` + (config.rotation
         ? " 最多持有 8 只，每 5 个交易日轮换 2 个名额。未到期权重偏差在 2 个百分点以内时保留股数，风控优先。"
         : portfolio.top_n && portfolio.rebalance_days
-        ? ` 活跃持仓最多 ${portfolio.top_n} 只，每 ${portfolio.rebalance_days} 个交易日调仓。` : "")
+        ? ` 活跃持仓最多 ${portfolio.top_n} 只。` : "")
         + (isTrainingReplay(config) ? " 从区间首个交易日起算，改变起点会移动调仓日。" : "")
         + " 盘后打分，下一交易日开盘模拟成交。";
       submit.textContent = `运行 ${config.label} 回测`;
@@ -1564,6 +1814,73 @@
       ${training && model.round_id ? identityMetric("优化轮次", model.round_id) : ""}</dl></details></div>`;
   }
 
+  function rotationReport(archive) {
+    const cfg = archive.settings?.rebalance;
+    const accounts = archive.rotation_analysis?.accounts;
+    if (!cfg || !accounts) return "";
+    const rows = Object.entries(accounts).map(([id,entry]) => {
+      const five = entry.horizons["5"];
+      return [h(id === "watchlist" ? "关注股 · " + rotationLabels[entry.mode] : rotationLabels[entry.mode]),
+        entry.cost === "normal" ? "常规" : "双倍", pct(entry.net_return), pct(entry.max_drawdown),
+        decimals(entry.sharpe,2), pct(entry.turnover), decimals(entry.fees + entry.slippage,2),
+        decimals(entry.mean_holding,1), count(entry.exits)+"/"+count(entry.attempts),
+        five.count ? pct(five.positive/five.count) : "—", pct(five.mean)];
+    });
+    const events = Object.entries(accounts).filter(([,v])=>v.attempts).map(([id,v])=>{
+      const label = (id==="watchlist" ? "关注股 · " : "") + rotationLabels[v.mode] +
+        (v.cost==="normal" ? " · 常规成本" : " · 双倍成本");
+      const format = (value, reason) => [orderLabels[value] || "—", reason && (reasons[reason] || reason)].filter(Boolean).map(h).join(" · ");
+      const detail = v.events.map(e => [
+        `<button type="button" class="table-button" data-turn-day="${h(e.date)}">${h(e.date)}</button>`,
+        h(e.stock), h(e.reason), e.replacement ? h(e.replacement) : "留现金", decimals(e.gap,3),
+        h(e.execution_date || "—"), format(e.sale, e.sale_reason), format(e.buy, e.buy_reason),
+        decimals(e.fees+e.slippage,2),
+        ...[1,3,5,10,20].map(days=>!e.sold ? "—" : e.outcomes[days] === undefined ? "未到期" :
+          e.outcomes[days]===null ? "缺价" : pct(e.outcomes[days].excess)),
+        pct(e.outcomes[5]?.original),
+      ]);
+      return `<details class="panel-inset"><summary>${h(label)} · 提前换仓 ${count(v.attempts)} 次</summary>
+        ${scrollTable([["观察期"],["已到期有价"],["改善"],["原股上涨"],["缺价"],["未到期"],["平均收益差"]],
+          Object.entries(v.horizons).map(([horizon,r])=>[h(horizon)+" 日", count(r.count),count(r.positive),count(r.rebound),
+            count(r.missing),count(r.immature),pct(r.mean)]))}
+        ${scrollTable([["信号日"],["换出股"],["触发原因"],["拟换入"],["分差"],["委托日"],["卖出"],["买入"],
+          ["费用及滑点"],["1 日差"],["3 日差"],["5 日差"],["10 日差"],["20 日差"],["原股 5 日"]],detail)}</details>`;
+    }).join("");
+    const p = cfg.policy;
+    return `<div class="panel-head"><h3>调仓效果对照</h3><span class="pill">${h(rotationLabels[cfg.applied])}</span></div>
+      <div class="panel-inset strategy-note">全池按照本次模型评分，期间不跨折追踪。定期周期 ${count(cfg.period)} 日。普通走弱 ${count(p.weak_days)} 日${p.use_severe ? "、严重走弱 "+count(p.severe_days)+" 日" : ""}确认，每日最多提前换 ${count(p.limit)} 只。${cfg.mode === "follow" ? "提交时跟随生效方案。" : "自定义回测。"}
+      <p>持仓天数按已清仓的持仓段计算。提前退出为完成数 / 请求数。收益差按成交价至各期末收盘价相减，未换入按现金计，仅统计已完全卖出且有价格的样本。净值另按账本计入实际费用。</p></div>
+      ${scrollTable([["调仓方式"],["成本"],["净收益"],["最大回撤"],["年化夏普"],["累计换手"],["费用及滑点"],["平均持仓日"],["提前退出"],["5 日改善率"],["5 日平均差"]],rows)}
+      ${events || '<p class="panel-inset strategy-note">本次没有触发提前换仓。</p>'}`;
+  }
+
+  function markRotationEvents(archive) {
+    const events = arr(archive.rotation_analysis?.accounts?.candidate?.events);
+    const line = local.series.find(s=>s.id==="candidate")?.line;
+    if (!events.length || !line?.setMarkers) return;
+    const dates = [...new Set(events.map(e=>e.date))];
+    line.setMarkers(dates.map(time=>({time, color:colors.candidate, shape:"circle", position:"aboveBar", size:.5})));
+    const note = document.createElement("p");
+    note.className = "panel-inset strategy-note";
+    note.setAttribute("role","status");
+    note.textContent = "圆点表示全池提前换仓信号。点击日期查看当日原因。";
+    stage.after(note);
+    note.id = "rotation-chart-note";
+    local.chart.subscribeClick(({time})=>{
+      const day = chartDate(time);
+      const rows = events.filter(e=>e.date===day);
+      if (rows.length) note.textContent = day+" · "+rows.map(e=>`${e.stock} ${e.reason} → ${e.replacement||"留现金"}`).join("，");
+    });
+  }
+
+  ragReport.addEventListener("click",event=>{
+    const button = event.target.closest("[data-turn-day]");
+    if (button) {
+      selectChartDay(button.dataset.turnDay, "candidate");
+      performancePanel.scrollIntoView({block:"start"});
+    }
+  });
+
   function renderRagReport(archive, source) {
     const report = reportHref(archive.report_url);
     const accounts = replayAccounts(archive.metrics || {}, source);
@@ -1584,13 +1901,14 @@
       ${rows.length ? scrollTable([
         ["账户"], ["净收益", "numeric"], ["最大回撤", "numeric"], ["费用（元）", "numeric"],
         ["滑点（元）", "numeric"], ["累计换手", "numeric"], ["平均在市敞口", "numeric"], ["现金、权益及次日成交时点校验"],
-      ], rows) : ""}`;
+      ], rows) : ""}${rotationReport(archive)}`;
   }
 
   function currentRagSettings() {
     const defaults = local.ragConfig?.defaults || {};
     const settings = { model_id: local.ragConfig?.model_id, symbols: [...watchlist.keys()].sort() };
     if (local.ragConfig?.package_id) settings.package_id = local.ragConfig.package_id;
+    if (readRotation()) settings.rebalance = readRotation();
     for (const name of ["start", "end", "cost"]) settings[name] = input(name).value;
     for (const name of ["initial_cash", "commission_bps", "slippage_bps"]) {
       settings[name] = Number(input(name).value || defaults[name]);
@@ -1600,8 +1918,15 @@
 
   function matchesRagSettings(saved) {
     const current = currentRagSettings();
+    const equalRotation = (a,b) => {
+      if (!b) return false;
+      return a.mode===b.mode && a.compare===b.compare && a.stress===b.stress &&
+        (a.mode==="follow" ? a.version===b.version :
+          a.period===b.period && Object.entries(a.policy).every(([k,v])=>v===b.policy?.[k]));
+    };
     return saved && Object.entries(current).every(([name, value]) => name === "symbols"
       ? JSON.stringify([...arr(saved.symbols)].sort()) === JSON.stringify(value)
+      : name === "rebalance" ? equalRotation(value, saved.rebalance)
       : saved[name] === value);
   }
 
@@ -1616,7 +1941,26 @@
       : `当前配置尚未运行。下方展示 ${shown.start} 至 ${shown.end} 的${shown.kind === "configured_rag" ? "已完成回测" : "封存报告"}。`;
   }
 
+  function ragFocus(archive, pinned) {
+    const route = pinned ? backtestRoute() : new URLSearchParams();
+    const account = route.get("account") ?? "candidate";
+    const date = route.get("date") ?? "";
+    if (["account", "date", "cost"].some((key) => route.getAll(key).length > 1)
+        || route.has("cost") && route.get("cost") !== archive.cost) {
+      throw new RangeError("回测链接参数重复或成本与账本不一致。");
+    }
+    if (!replayAccounts(archive.metrics || {}, true).includes(account)) {
+      throw new RangeError("该回测不含链接指定的账户。");
+    }
+    const series = arr(archive.performance?.series).find(({ id }) => id === account);
+    if (route.has("date") && (!isoDay.test(date) || !arr(series?.points).some((point) => point.date === date))) {
+      throw new RangeError("该账户在指定日期没有账本记录。");
+    }
+    return { account, date };
+  }
+
   function renderProductionArchive(archive, pinned) {
+    const focus = ragFocus(archive, pinned);
     const configured = archive.kind === "configured_rag";
     local.displayedRag = archive;
     renderReportBinding();
@@ -1625,7 +1969,7 @@
     const costs = archive.cost === "double" ? "双倍成本" : "常规成本";
     const publication = training ? (pinned ? "固定优化候选" : "研究最优候选")
       : configured ? "该次回测绑定" : archive.status === "approved"
-        ? (pinned ? "已发布的历史版本" : local.selection === "production" ? "当前生产模型" : "研究最优版本") : "历史版本";
+        ? (pinned ? "已发布的历史版本" : local.selection === "production" ? (window.RoundWinner?.enabled ? window.RoundWinner.title : "当前生产模型") : "研究最优版本") : "历史版本";
     const account = archive.metrics?.candidate || {};
     const baseline = archive.metrics?.baseline || {};
     const netGain = num(account.net_return) - num(baseline.net_return);
@@ -1637,7 +1981,7 @@
         : "全量 RAG 使用冻结专家来源，自动优化融合与组合参数。";
     } else {
       archiveNote.textContent = configured ? "可打开同版本的原始封存账本。"
-        : `${pinned ? "当前查看固定版本。" : "自动跟随生产登记。"}按封存区间和股票池查看历史账本。`;
+        : `${pinned ? "当前查看固定版本。" : "自动跟随最新发布。"}按封存区间和股票池查看历史账本。`;
     }
     archiveCost.closest("label").hidden = configured || Boolean(local.ragConfig?.runnable);
     archivePin.hidden = pinned && !configured;
@@ -1659,6 +2003,7 @@
     const provenance = configured && archive.continuity === "continuous" ? ragProvenance(archive.provenance) : [];
     $("#strategy-archive-context").textContent = [
       `${period} · ${count(archive.sessions)} 个交易日`,
+      focus.date && `账本定位至${names[focus.account]} ${focus.date}，持仓按期末展示`,
       archive.continuity === "continuous" && "连续账户",
       ...new Set([...segments, ...provenance]),
     ].filter(Boolean).join(" · ");
@@ -1666,21 +2011,23 @@
     performancePanel.hidden = false;
     chartNode.setAttribute("aria-label", `${training ? "训练候选" : "发布模型"}、同池基线与沪深 300 净值对照图`);
     renderChart(archive.performance);
-    const source = { configured, run_id: archive.run_id, model_id: archive.model_id, cost: archive.cost,
+    markRotationEvents(archive);
+    if (focus.date) selectChartDay(focus.date, focus.account);
+    const source = { configured, focus, run_id: archive.run_id, model_id: archive.model_id, cost: archive.cost,
       start: archive.start, end: archive.end };
     const accounts = archive.metrics || {};
     renderRagReport(archive, source);
     showLedger(source, accounts);
     showHoldings(archive.run_id, accounts, source);
     showActivity(archive.run_id, accounts, source);
-    const files = archiveDownloads(archive.downloads, archive.folds);
+    const files = archiveDownloads([...arr(archive.downloads), ...arr(archive.rotation_analysis?.downloads)], archive.folds);
     result.innerHTML = files ? `<section class="panel" aria-labelledby="strategy-archive-files-title">
       <div class="panel-head"><h2 id="strategy-archive-files-title">下载账本</h2></div>${files}</section>` : "";
-    publishMarketSelection("candidate");
+    publishMarketSelection(focus.account, true);
   }
 
   async function openProductionArchive(modelId, cost, pinned, request) {
-    const key = `${modelId}/${cost}/${pinned}`;
+    const key = `${modelId}/${cost}/${pinned}/${pinned ? location.hash : ""}`;
     archiveCost.value = cost;
     if (local.archiveKey === key) { archiveCost.disabled = false; return; }
     archiveNote.textContent = "正在读取封存的回测账本…";
@@ -1701,20 +2048,37 @@
 
   async function readRagJob(run) {
     if (!runKey.test(run)) throw new Error("RAG 回测编号无效。");
-    const job = await api(`/api/expert/jobs/${encodeURIComponent(run)}`);
-    if (job.kind !== "rag-replay" || job.run_id !== run || !archiveModelKey.test(job.model_id || "")) {
-      throw new Error("任务与 RAG 回测版本不一致。");
+    // The close workflow writes a verified result without submitting an interactive job.
+    if (!run.includes("-close-ledger-")) {
+      try {
+        const job = await api(`/api/expert/jobs/${encodeURIComponent(run)}`);
+        if (job.kind !== "rag-replay" || job.run_id !== run || !archiveModelKey.test(job.model_id || "")) {
+          throw new Error("任务与 RAG 回测版本不一致。");
+        }
+        return { job };
+      } catch (error) {
+        if (error.status !== 404 || error.code !== "unknown_job") throw error;
+      }
     }
-    return job;
+    const report = await api(`/api/expert/backtest-runs/${encodeURIComponent(run)}`);
+    const settings = report.settings;
+    if (report.kind !== "configured_rag" || report.run_id !== run || !archiveModelKey.test(report.model_id || "")
+        || settings?.model_id !== report.model_id || settings.package_id !== report.package_id
+        || report.package_id != null && !modelVersionKey.test(report.package_id)
+        || !["normal", "double"].includes(report.cost) || settings.cost !== report.cost
+        || settings.start !== (report.requested_start || report.start) || settings.end !== (report.requested_end || report.end)) {
+      throw new Error("已归档账本与回测版本或配置不一致。");
+    }
+    return { report };
   }
 
   async function openRagResult(job, request) {
-    if (local.ragResult === job.run_id) return;
-    const result = await api(`/api/expert/backtest-runs/${encodeURIComponent(job.run_id)}`);
+    const result = local.ragResult === job.run_id && local.displayedRag
+      || await api(`/api/expert/backtest-runs/${encodeURIComponent(job.run_id)}`);
     if (request !== local.request || page.hidden) return;
     if (result.kind !== "configured_rag" || result.model_id !== job.model_id || result.run_id !== job.run_id
         || result.package_id !== job.settings?.package_id) {
-      throw new Error("回测账本与本次运行绑定的生产模型不一致。");
+      throw new RangeError("回测账本与本次运行绑定的生产模型不一致。");
     }
     bindRagForm(local.ragConfig, job.run_id, result.settings);
     renderProductionArchive(result, true);
@@ -1722,11 +2086,13 @@
     feedback.textContent = result.package_id ? "已用本次配置完成回测。" : "旧报告仅核验模型编号，未记录完整策略包。";
   }
 
-  async function openRagView({ modelId, packageId, revision, cost, pinned, job, request }) {
+  async function openRagView({ modelId, packageId, revision, cost, pinned, job, report, request }) {
     archiveView(true);
-    const key = job?.run_id || `${pinned ? "archive" : "active"}/${modelId}/${packageId || ""}/${revision || ""}`;
+    const preset = rotationRoute();
+    const key = report?.run_id || job?.run_id || `${pinned ? "archive" : "active"}/${modelId}/${packageId || ""}/${revision || ""}` +
+      (preset ? "/"+JSON.stringify(preset) : "");
     const changed = local.ragFormKey !== key;
-    const draft = pinned && !job && packageId && packageId === local.ragConfig?.package_id
+    const draft = pinned && !job && !report && packageId && packageId === local.ragConfig?.package_id
       && local.ragConfig?.model_id === modelId && local.ragConfig.runnable ? currentRagSettings() : null;
     if (changed) {
       if (local.ragFormKey) clearPortfolioResult();
@@ -1739,10 +2105,21 @@
       archiveSetup.open = pinned && !job && !packageId;
       $("#strategy-model").textContent = "正在核对 RAG 版本和回测区间…";
     }
-    if (!pinned || ((job || packageId) && changed)) {
+    if (report) {
+      local.ragFormKey = key;
+      local.job = null;
+      archiveSetup.open = false;
+      renderProgress(null);
+      renderProductionArchive(report, true);
+      local.ragResult = report.run_id;
+      controls();
+      feedback.textContent = report.package_id ? "已核验归档回测账本。" : "旧报告仅核验模型编号，未记录完整策略包。";
+      return;
+    }
+    if (!pinned || ((job || packageId || preset) && changed)) {
       const previous = local.ragConfig;
       const query = new URLSearchParams({ model_id: modelId });
-      if (pinned && !job && packageId) query.set("package_id", packageId);
+      if (packageId) query.set("package_id", packageId);
       const config = await api(`/api/expert/backtest-config?${query}`);
       if (request !== local.request || page.hidden) return;
       if (config.model_id !== modelId) throw new Error("回测配置与所选版本不一致。");
@@ -1753,7 +2130,7 @@
       bindSelectionPin(config);
       if (!config.runnable) archiveSetup.open = true;
       if (previous !== local.ragConfig) {
-        const publication = job ? "该次回测绑定" : pinned ? "已固定策略包" : local.selection === "production" ? "当前生产模型"
+        const publication = job ? "该次回测绑定" : pinned ? "已固定策略包" : local.selection === "production" ? (window.RoundWinner?.enabled ? window.RoundWinner.title : "当前生产模型")
           : isTrainingReplay(config) ? "研究最优候选" : "研究最优版本";
         renderRagModel(config, publication, range(config.start, config.end), false);
       }
@@ -1855,7 +2232,10 @@
       }
     } catch (error) {
       if (request === local.request && !page.hidden) {
-        if (active(local.job) || local.job?.status === "completed") {
+        if (error instanceof RangeError) {
+          clearPortfolioResult();
+          showError(error);
+        } else if (active(local.job) || local.job?.status === "completed") {
           viewStatus.hidden = false;
           viewStatus.className = "notification warning";
           viewStatus.textContent = error.message;
@@ -1871,9 +2251,16 @@
     clearTimeout(local.timer);
     clearTimeout(local.productionTimer);
     const request = ++local.request;
-    if (page.hidden) return;
-    viewStatus.hidden = true;
     const route = backtestRoute();
+    if (page.hidden || !adaptiveRoute(route)) window.AdaptiveReplay?.closeBacktest();
+    if (page.hidden) return;
+    if (adaptiveRoute(route)) {
+      clearTimeout(local.dateTimer);
+      ++local.dateRequest;
+      submit.disabled = true;
+      return window.AdaptiveReplay.backtest(route);
+    }
+    viewStatus.hidden = true;
     const automatic = followsProduction(route);
     const pinnedRag = route.get("rag_model");
     const ragRun = route.get("rag_run");
@@ -1890,11 +2277,12 @@
         throw new Error("请使用带有完整版本编号的固定回测链接。");
       }
       const legacyVersion = ["run", "source_run", "model_version", "strategy"].some((field) => route.has(field));
-      if ((pinnedRag !== null && (!archiveModelKey.test(pinnedRag) || ragRun !== null || legacyVersion))
+      if (route.getAll("rag_model").length > 1 || route.getAll("rag_run").length > 1
+        || (pinnedRag !== null && (!archiveModelKey.test(pinnedRag) || ragRun !== null || legacyVersion))
         || (ragRun !== null && (!runKey.test(ragRun) || legacyVersion))) {
         throw new Error("RAG 回测链接的模型版本无效。");
       }
-      const modelUrl = automatic && local.selection === "production"
+      const modelUrl = !automatic || local.selection === "production"
         ? "/api/expert/backtest-model?selection=production" : "/api/expert/backtest-model";
       production = await api(modelUrl).catch((error) => { if (automatic) throw error; return null; });
       if (request !== local.request || page.hidden) return;
@@ -1904,8 +2292,8 @@
           completed: "本轮独立确认已结束。" };
         const promotion = typeof production.promotion_enabled === "boolean"
           ? production.promotion_enabled ? "自动晋升已开启。" : "自动晋升已关闭。" : "";
-        modelContextNote.textContent = promotion + (confirmation[production.confirmation_status] || "");
-        modelContextNote.dataset.state = production.confirmation_status === "blocked" ? "attention" : "ready";
+        modelContextNote.textContent = window.RoundWinner?.enabled ? "采用提交时已发布的版本，观察期表现仅供复盘。" : promotion + (confirmation[production.confirmation_status] || "");
+        modelContextNote.dataset.state = !window.RoundWinner?.enabled && production.confirmation_status === "blocked" ? "attention" : "ready";
         modelContextNote.hidden = !modelContextNote.textContent;
       }
       if (automatic && quiet && local.ragDirty && (local.ragConfig?.model_id !== production?.model_id
@@ -1918,27 +2306,34 @@
         return;
       }
       if (ragRun || pinnedRag || automatic && production?.kind === "archived_rag") {
-        const job = ragRun ? await readRagJob(ragRun) : null;
+        const { job, report } = ragRun ? await readRagJob(ragRun) : {};
         if (request !== local.request || page.hidden) return;
-        const modelId = job?.model_id || pinnedRag || production.model_id;
+        const binding = job || report;
+        const modelId = binding?.model_id || pinnedRag || production.model_id;
         if (!archiveModelKey.test(modelId || "")) throw new Error("RAG 策略版本编号无效。");
         local.model = null;
         const requestedCost = route.get("cost");
         const cost = ["double", "normal"].includes(requestedCost) ? requestedCost
           : automatic ? production?.default_cost : "";
-        if (job && requestedPackage && requestedPackage !== job.settings?.package_id) {
+        if (binding && requestedPackage && requestedPackage !== binding.settings?.package_id) {
           throw new Error("回测运行记录和链接的完整策略版本不一致。");
         }
-        await openRagView({ modelId, packageId: automatic ? production.package_id : job?.settings?.package_id || requestedPackage,
+        await openRagView({ modelId, packageId: automatic ? production.package_id : binding?.settings?.package_id || requestedPackage,
           revision: automatic ? production.lifecycle_revision : null, cost,
-          pinned: Boolean(pinnedRag || job), job, request });
+          pinned: Boolean(pinnedRag || binding), job, report, request });
         return;
       }
       if (automatic && production?.kind !== "expert") throw new Error("生产回测模型无法核验。");
       if (quiet && !local.ragView && production && local.model?.model_id === production.model_id
           && local.model?.model_version === production.model_version
           && local.model?.package_id === production.package_id
-          && local.model?.lifecycle_revision === production.lifecycle_revision) return;
+          && local.model?.lifecycle_revision === production.lifecycle_revision) {
+        if (local.selection === "production") {
+          await refreshOverview();
+          if (request === local.request && !page.hidden && !local.pending && !active(local.job)) checkDates();
+        }
+        return;
+      }
     } catch (error) {
       if (request !== local.request || page.hidden) return;
       if (local.archiveKey && !archiveSetup.hidden && quiet) {
@@ -2001,6 +2396,13 @@
         local.model = { ...local.model, package_id: recordedPackage || requestedPackage };
       }
       renderCurrentModel($("#strategy-model"), local.model);
+      if(!selected){
+        const id=local.selection+"/"+(local.model.package_id||local.model.model_version||local.model.source_run_id||"");
+        if(draftKey!=="khquant.strategy.draft.v1/expert/"+id){
+          if(local.rendered)clearPortfolioResult();
+          expertDraft(id,defaultFields);
+        }
+      }
       bindSelectionPin(local.model);
       if (selected) {
         modelContextNote.hidden = false;
@@ -2021,6 +2423,7 @@
         input("end").value = model.status === "production_fallback" && isoDay.test(latestMarketDay) ? latestMarketDay : model.as_of;
         local.initialized = Boolean(isoDay.test(input("start").value) && isoDay.test(input("end").value));
       }
+      productionDates(null);
       checkDates();
       if (local.job && (!selected || selected === local.job.run_id)) {
         viewStatus.hidden = true;
@@ -2031,8 +2434,9 @@
         renderProgress(null);
         if (selected) await openResult(selected, request, report);
         else {
+          if (automatic && local.model.run_id && local.model.status !== "unavailable") publishMarketSelection("full_pool", true);
           setup.open = true;
-          feedback.textContent = local.model.run_id ? "已就绪，可运行回测。" : (local.model.reason || "当前策略模型待发布。");
+          feedback.textContent = local.model.run_id ? "正在核对回测日期…" : (local.model.reason || "当前策略模型待发布。");
         }
       }
     } catch (error) { if (request === local.request) showError(error); }
@@ -2040,6 +2444,7 @@
   }
 
   result.addEventListener("click", async (event) => {
+    if (adaptiveRoute()) return;
     const button = event.target.closest("[data-candidate-generate]");
     if (!button || local.candidatePending || button.disabled) return;
     const backtest = button.dataset.candidateGenerate;
@@ -2066,6 +2471,12 @@
   });
 
   function onConfigEdit(event) {
+    if (event.target.closest("#strategy-rotation")) updateRotationNote();
+    if(event.target===search || event.target===bulk){
+      if(event.target===bulk)saveDraft();
+      return;
+    }
+    if (event.target.name === "end" && !local.synchronizing) local.manualEnd = true;
     markDirty();
     if (event.target.name === "start" || event.target.name === "end") {
       rememberRagDate(event.target.name);
@@ -2076,7 +2487,11 @@
   form.addEventListener("change", onConfigEdit);
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    if (submit.disabled || !form.reportValidity()) return;
+    if (adaptiveRoute() || submit.disabled || !form.reportValidity()) return;
+    if (local.ragConfig && !watchlist.size && excludedRag.length) {
+      feedback.textContent = "名单全部在固定池外，未提交全池回测。请补充池内股票或主动清空名单。";
+      return;
+    }
     const data = new FormData(form);
     const body = Object.fromEntries(["start", "end", "cost", "initial_cash", "commission_bps", "slippage_bps"].map((name) => [name, data.get(name)]).filter(([, value]) => value !== ""));
     if (body.end < body.start) { feedback.textContent = "结束日期应在开始日期当天或之后。"; return; }
@@ -2088,6 +2503,7 @@
     const rag = local.ragConfig;
     if (rag) {
       body.model_id = rag.model_id;
+      if (readRotation()) body.rebalance = readRotation();
       if (rag.package_id) {
         body.package_id = rag.package_id;
         if (rag.lifecycle_revision && ["research_best", "production"].includes(local.selection)) {
@@ -2142,6 +2558,11 @@
   });
 
   updateWatchlist();
+  window.addEventListener("khquant:policy", () => {
+    if (page.hidden || !followsProduction(backtestRoute())) return;
+    if (local.selection !== "production" || backtestRoute().has("selection")) return show();
+    describeSelection();
+  });
   window.addEventListener("hashchange", show);
   window.addEventListener("focus", refreshProduction);
   document.addEventListener("visibilitychange", refreshProduction);

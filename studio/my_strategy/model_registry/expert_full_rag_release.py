@@ -24,12 +24,26 @@ _CHECKS = ("cash_verified", "equity_verified", "next_session_verified")
 WEIGHT_POLICY = "fixed_68_32_zero_control_v2"
 
 
+def paired_weight_valid(candidate: dict, policy: dict | None) -> bool:
+    """Old seals retain fixed 68/32. New seals require an explicit policy and allowed ratio."""
+    from my_strategy.research_workbench import expert_promotion_policy as risk
+
+    knn = candidate["params"]["knn_weight_pct"]
+    if type(knn) is not int or not candidate_weight_valid(candidate):
+        return False
+    if policy is None:
+        return knn == 68 and candidate.get("weight_policy") != risk.VERSION
+    return (policy.get("version") == risk.VERSION and policy.get("knn_weights") == list(risk.KNN_CHOICES)
+            and candidate.get("weight_policy") == risk.VERSION and knn in risk.KNN_CHOICES)
+
+
 def candidate_weight_valid(candidate: dict) -> bool:
     """Zero is eligible only under the policy sealed by the new paired round."""
     weight = candidate["params"]["rag_weight_pct"]
     if type(weight) is not int:
         return False
-    if candidate.get("weight_policy") == WEIGHT_POLICY:
+    from my_strategy.research_workbench import expert_promotion_policy as risk
+    if candidate.get("weight_policy") in (WEIGHT_POLICY, risk.VERSION):
         return weight == 0 or 5 <= weight <= 30
     return "weight_policy" not in candidate and 0 < weight < 100
 
@@ -71,13 +85,12 @@ def _prospective_returns(report: dict) -> dict:
             or len(parsed) < 2 or dates != [d.isoformat() for d in sorted(set(parsed))]
             or dates[0] <= report["locked_at"][:10]):
         raise ValueError("生产升级需要冻结版本后独立记录的连续确认窗口。")
-    params = report["candidate"]["params"]
-    if (type(params["knn_weight_pct"]) is not int or params["knn_weight_pct"] != 68
-            or not candidate_weight_valid(report["candidate"])):
-        raise ValueError("候选须保持专家内部 68/32，并使用有效的 RAG 权重。")
+    if not paired_weight_valid(report["candidate"], report.get("selection_policy")):
+        raise ValueError("候选专家及 RAG 权重不符合已封存的选择规则。")
     returns = {}
+    upgraded = "selection_policy" in report
     for lane in ("baseline", "selected"):
-        for cost in ("normal", COMPARISON_COST):
+        for cost in (("normal", COMPARISON_COST, "stress") if upgraded else ("normal", COMPARISON_COST)):
             fold = report[lane][cost]
             value = fold["total_return"]
             if (not isfinite(value) or fold["sessions"] != len(dates)
@@ -86,7 +99,9 @@ def _prospective_returns(report: dict) -> dict:
             returns[(lane, cost)] = float(value)
     baseline = returns[("baseline", COMPARISON_COST)]
     candidate = returns[("selected", COMPARISON_COST)]
+    from my_strategy.research_workbench import expert_promotion_policy as risk
     return {
+        **({"promotion_gate": risk.assess(report)} if upgraded else {}),
         "baseline_net_return": baseline, "candidate_net_return": candidate,
         "net_return_improvement": candidate - baseline, "better_comparable_net_return": candidate > baseline,
         "basis": "higher_comparable_net_return", "cost": COMPARISON_COST, "start": dates[0],
@@ -300,10 +315,14 @@ def consider(
     registry = registry or default_registry()
     from .strategy_lifecycle import resolve
 
-    if resolve("production", registry) is not None:
-        return {"state": "unified_lifecycle_required", "decision": "unified_lifecycle_required",
+    required = {"state": "unified_lifecycle_required", "decision": "unified_lifecycle_required",
                 "run_id": run_id, "reason": "完整前瞻比较须绑定统一生产策略包后晋升。"}
+    if resolve("production", registry) is not None:
+        return required
     path, report, comparison, digest = _prospective_checked(run_id)
+    if "selection_policy" in report:
+        # Only the unified lifecycle can verify current holdings, actual handover costs and alias revision.
+        return required
     with _submission():
         expected = _expected(registry)
         entry = _register_prospective(registry, run_id, path, report, comparison, digest)

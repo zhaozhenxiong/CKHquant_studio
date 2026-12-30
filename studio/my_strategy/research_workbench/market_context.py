@@ -17,14 +17,16 @@ import pandas as pd
 
 from my_strategy.core.run_context import stable_hash
 from . import expert_backtest_activity as activity
-from . import expert_replay, expert_replay_archive as legacy, expert_replay_window, latent_api
-from . import production_backtest, production_backtest_run, production_backtest_visuals as visuals
+from . import expert_replay, expert_replay_archive as legacy, expert_replay_window, latent_api, market_close
+from . import production_backtest, production_backtest_run, production_backtest_visuals as visuals, score_snapshot
 
 
 _FIELDS = {"mode", "selection", "run", "model_id", "package_id", "account", "cost", "fold", "date", "view",
-           "industry", "table", "page"}
+           "industry", "table", "page", "close_run", "score_status"}
+_SCORE_STATES = ("normal", "fallback", "disabled", "unknown")
+_CHANGES = ("previous_rank", "rank_change", "previous_score", "score_change")
 _LABELS = {"candidate": "策略全池", "baseline": "同池基线", "watchlist": "关注股", "full_pool": "全池归档"}
-_TABLES = {"candidates", "targets", "positions", "orders", "trades"}
+_TABLES = {"candidates", "targets", "positions", "orders", "trades", "plan"}
 _PAGE_SIZE = 50
 LOG = logging.getLogger(__name__)
 
@@ -36,7 +38,7 @@ def _options(query: str) -> dict:
             raise ValueError("Unknown or duplicate market filters")
         result = {key: items[0].strip() for key, items in values.items()}
         result.setdefault("mode", "archive" if result.get("run") or result.get("model_id") else "latest")
-        result.setdefault("selection", "research_best")
+        result.setdefault("selection", "production" if result["mode"] == "latest" else "research_best")
         result.setdefault("page", "1")
         if (result["mode"] not in {"latest", "archive"} or result["selection"] not in {"research_best", "production"}
                 or result.get("account", "") not in {"", *_LABELS}
@@ -48,12 +50,16 @@ def _options(query: str) -> dict:
             expert_replay._day(result["date"])
         if result.get("run") and not latent_api.ID.fullmatch(result["run"]):
             raise ValueError("Invalid market run")
+        if "close_run" in result and not latent_api.ID.fullmatch(result["close_run"]):
+            raise ValueError("Invalid market report")
         if result.get("model_id") and not re.fullmatch(r"[0-9a-f]{16}", result["model_id"]):
             raise ValueError("Invalid market model")
         if result.get("package_id") and not re.fullmatch(r"[0-9a-f]{64}", result["package_id"]):
             raise ValueError("Invalid strategy package")
         if result.get("fold") and not re.fullmatch(r"[a-z][a-z0-9_]*", result["fold"]):
             raise ValueError("Invalid market fold")
+        if "score_status" in result and (result.get("table") != "candidates" or result["score_status"] not in _SCORE_STATES):
+            raise ValueError("Invalid score status filter")
     except ValueError as error:
         raise latent_api.RouteError(400, "invalid_market_context", "市场模式、策略、账户或日期参数不合法。") from error
     return result
@@ -119,6 +125,11 @@ def _open_legacy(run: str, options: dict) -> LegacySource:
 def _open(options: dict):
     """Resolve only a supplied run/model or the selected authoritative alias."""
     current = None
+    latest = options.get("mode") == "latest" and not (options.get("run") or options.get("model_id"))
+    if options.get("close_run") or latest:
+        resolved = market_close.resolve(options)
+        if resolved is not None:
+            return resolved
     if run := options.get("run"):
         root = latent_api._run_folder(run)
         if (root / production_backtest_run.REPORT).is_file():
@@ -134,6 +145,8 @@ def _open(options: dict):
             if error.status != 404:
                 raise
             return None, {"reason": str(error)}
+        if latest and current.get("package_id"):
+            return None, {"reason": "当前策略尚未发布日结，请到数据与任务查看进度。"}
         if current.get("kind") == "expert":
             # The production lane may still use a legacy expert.  Match its
             # immutable native version, not an unrelated latest research job.
@@ -235,9 +248,11 @@ def _daily(source, account: str, options: dict) -> pd.DataFrame:
 def _strategy(source, current: dict | None, options: dict, requested: str = "") -> tuple[dict, list[str]]:
     if source is None:
         return {"status": "unavailable", "label": (current or {}).get("label", "尚无策略结果"),
-                "reason": "当前策略尚无可核验的市场回测结果。", "account": "", "accounts": [], "folds": [],
+                "reason": (current or {}).get("reason") or "当前策略尚无可核验的市场回测结果。",
+                "account": "", "accounts": [], "folds": [], "synced": False,
                 "dates": [], "candidate_status": "unavailable", "summary": {}}, []
-    account = _account(source, options)
+    close = (current or {}).get("close")
+    account = close["arm"] if close else _account(source, options)
     daily = _daily(source, account, options)
     dates = daily["date"].tolist()
     if options["mode"] == "archive" and requested and requested not in dates:
@@ -254,7 +269,7 @@ def _strategy(source, current: dict | None, options: dict, requested: str = "") 
     positions, orders, trades = (_dates(source.read(account, key)) for key in ("positions", "orders", "trades"))
     if selected_fold:
         positions, orders, trades = (f.loc[f["fold"].eq(selected_fold)] for f in (positions, orders, trades))
-    signal_dates = orders.get("signal_date", pd.Series(dtype=str)).dropna()
+    signal_dates = orders.loc[orders["date"].le(day)].get("signal_date", pd.Series(dtype=str)).dropna()
     known_signals = signal_dates.loc[signal_dates.le(day)]
     last_rebalance = known_signals.max() if not known_signals.empty else None
     if "decision_sessions" in catalog["tables"]:
@@ -278,12 +293,16 @@ def _strategy(source, current: dict | None, options: dict, requested: str = "") 
     original = source.report.get("source", {})
     legacy_source = isinstance(source, LegacySource)
     native_label = source.report.get("label") or original.get("label") or (current or {}).get("label") or "归档策略"
-    package_id = source.report.get("package_id") or original.get("package_id") or options.get("package_id") or (current or {}).get("package_id")
+    package_id = source.report.get("package_id") or original.get("package_id")
+    if not close:
+        package_id = package_id or options.get("package_id") or (current or {}).get("package_id")
     backtest = ({"run" if legacy_source else "rag_run": source.run_id} if source.source_type == "run"
                 else {"rag_model": source.model_id, "cost": source.cost})
     if package_id:
         backtest["package_id"] = package_id
-    return {
+    if day:
+        backtest.update(account=account, date=day, cost=source.cost)
+    meta = {
         "status": "available" if day else "unavailable", "kind": "legacy" if legacy_source else "rag",
         "legacy": legacy_source, "source_type": source.source_type, "run_id": source.run_id,
         "model_id": source.model_id, "package_id": package_id, "label": native_label,
@@ -296,6 +315,7 @@ def _strategy(source, current: dict | None, options: dict, requested: str = "") 
         "cost": source.cost, "fold": selected_fold, "folds": list(getattr(source, "folds", ())),
         "start": dates[0], "end": dates[-1], "dates": dates, "ledger_end": dates[-1], "date": day,
         "signal_date": signal_day, "last_rebalance": last_rebalance,
+        "score_count": int(row["finite_scores"]) if pd.notna(row.get("finite_scores")) else None,
         "candidate_status": "available" if candidates_available else "unavailable",
         "candidate_reason": None if candidates_available else "本归档未保存完整候选证据，不能从成交或持仓反推。",
         "sector_available": bool(source.report.get("sector_resonance")),
@@ -303,14 +323,18 @@ def _strategy(source, current: dict | None, options: dict, requested: str = "") 
         "backtest_url": f"#backtest?{urlencode(backtest)}",
         "revision": stable_hash({"run": source.run_id, "model": source.model_id, "cost": source.cost,
                                  "account": account, "fold": selected_fold, "proofs": catalog["revision"],
-                                 "alias": (current or {}).get("lifecycle_revision")}),
+                                 "alias": (current or {}).get("lifecycle_revision"),
+                                 "close_run": (current or {}).get("close_run")}),
         "summary": {**{key: activity._number(row.get(key)) for key in ("equity", "cash", "market_value", "net_return", "fees")},
                     "positions": len(position_day), "orders": int(orders["date"].eq(day).sum()),
                     "active_positions": len(position_day) - stranded_count if states_known else None,
                     "stranded_positions": stranded_count, "stranded_value": stranded_value,
                     "trades": int(trades["date"].eq(day).sum())},
         "reason": "行情日尚无对应策略账本，以下账户仍显示原估值日。" if requested and day != requested else None,
-    }, dates
+    }
+    if close:
+        market_close.decorate(meta, current, requested, source)
+    return meta, dates
 
 
 def _frozen_market(source, day: str) -> dict:
@@ -343,6 +367,40 @@ def frozen_identity(source) -> dict:
               if source.source_type == "archive" else source.report)
     return {"run_id": source.run_id, "model_id": source.model_id, "source_type": source.source_type,
             "report_sha256": stable_hash(report)}
+
+
+def _frozen_tail(archive, items: list[dict], missing: set[str]) -> tuple[pd.DataFrame, pd.Series]:
+    """Resolve only the immutable adjusted bars pinned by this account's replay."""
+    from . import expert_tail_replay, full_rag_replay_tail
+
+    blocks, benchmarks = [], []
+    versions = (expert_tail_replay.TAIL_HFQ.parent / "versions").resolve()
+    for item in items:
+        root, report = full_rag_replay_tail._manifest(archive, item)
+        days = pd.to_datetime(sorted(missing.intersection(report["dates"])))
+        if not len(days):
+            continue
+        hfq = report["sources"]["input_revision"]["hfq"]
+        path = Path(hfq["path"]).resolve(strict=True)
+        if (path.parent.parent != versions or path.name != expert_tail_replay.TAIL_HFQ.name
+                or expert_replay._sha(path) != hfq["sha256"]):
+            raise ValueError("续接复权文件与账户锁定的版本不一致。")
+        prices = pd.read_parquet(path, columns=["date", "stock", "open", "high", "low", "close"])
+        prices["date"] = pd.to_datetime(prices["date"])
+        tape = pd.read_parquet(root / "data_snapshots/market.parquet",
+                               columns=["date", "stock", "industry", "amount", "has_trade_price"])
+        tape["date"] = pd.to_datetime(tape["date"])
+        blocks.append(tape.loc[tape.date.isin(days)].merge(prices, on=["date", "stock"], how="left",
+                                                          validate="one_to_one"))
+        benchmark = pd.read_parquet(root / "data_snapshots/benchmark.parquet")
+        benchmark.index = pd.to_datetime(benchmark["date"])
+        benchmarks.append(benchmark.loc[days, "close"])
+    if not blocks:
+        raise ValueError("原冻结复权行情没有覆盖本次账户全部日期，未切换历史行业视图。")
+    frame = pd.concat(blocks, ignore_index=True)
+    if set(frame.loc[frame.close.notna(), "date"].dt.strftime("%Y-%m-%d")) != missing:
+        raise ValueError("账户续接日缺少可核验复权行情。")
+    return frame, pd.concat(benchmarks, verify_integrity=True)
 
 
 def prepare_frozen(*, run_id: str | None = None, model_id: str | None = None, cost: str = "normal") -> dict:
@@ -385,12 +443,17 @@ def prepare_frozen(*, run_id: str | None = None, model_id: str | None = None, co
     start_position = frozen_days.searchsorted(pd.Timestamp(source.folds[0]["start"]))
     frame = frame.loc[frame["date"].ge(frozen_days[max(0, start_position - 80)])]
     expected = _daily(source, source.accounts[0], options)["date"]
-    if not set(expected) <= set(pd.to_datetime(frame["date"]).dt.strftime("%Y-%m-%d")):
-        raise ValueError("原冻结复权行情没有覆盖本次账户全部日期，未切换历史行业视图。")
     benchmark = pd.read_parquet(benchmark_path)
     if "date" in benchmark:
         benchmark = benchmark.set_index("date")
-    return market_quotes.publish_frozen(frame, benchmark["close"], identity, adjusted=True)
+    closes = benchmark["close"]
+    missing = set(expected) - set(pd.to_datetime(frame["date"]).dt.strftime("%Y-%m-%d"))
+    if missing:
+        items = source.report.get("source", {}).get("full_tail", []) if run_id else []
+        suffix, extra = _frozen_tail(archive, items, missing)
+        frame = pd.concat([frame, suffix], ignore_index=True)
+        closes = pd.concat([closes, extra], verify_integrity=True)
+    return market_quotes.publish_frozen(frame, closes, identity, adjusted=True)
 
 
 def refresh_selected_frozen(selection: str | None = None) -> dict:
@@ -438,12 +501,46 @@ def prepare_run_view(run_id: str, cost: str) -> dict:
     return result
 
 
-def context(query: str = "") -> dict:
-    options = _options(query)
-    market = _latest_market(options.get("date")) if options["mode"] == "latest" else None
+def _live_source(options: dict, market: dict | None = None):
+    """Reject a replaced same-day snapshot without invalidating an explicit historical edition."""
     source, current = _open(options)
+    if (not (current or {}).get("close") or options.get("close_run")
+            or options["mode"] != "latest" or current["historical"]):
+        return source, current, market
+    if market is None:
+        market = _latest_market(options.get("date"))
+    if market.get("date") == current["close"]["as_of"] and (
+            market.get("revision") != current["quote_revision"] or market.get("status", "available") != "available"):
+        return None, {"reason": "行情版本已变化或待核验，请等待对应日结发布。",
+                      "verified_archive": {"date": current["close"]["as_of"], "run": current.get("close_run")}}, market
+    return source, current, market
+
+
+def _resolve_selection(options: dict, direct: dict | None = None) -> None:
+    """Follow the executing version only for a moving alias. Never redirect sealed links."""
+    if (options["mode"] != "latest" or options["selection"] != "research_best"
+            or any(options.get(k) for k in ("close_run", "run", "model_id", "package_id"))):
+        return
+    if direct is None:
+        from . import direct_release
+        direct = direct_release.context()
+    if direct["enabled"]:
+        options["selection"] = "production"
+
+
+def context(query: str = "") -> dict:
+    from . import direct_release
+    options = _options(query)
+    direct = direct_release.context()
+    _resolve_selection(options, direct)
+    market = _latest_market(options.get("date")) if options["mode"] == "latest" else None
+    source, current, market = _live_source(options, market)
     requested = options.get("date") or (market or {}).get("date") or ""
     strategy, dates = _strategy(source, current, options, requested)
+    if strategy.get("close_run") and market is not None:
+        strategy["synced"] = bool(strategy["synced"] and market.get("date") == requested
+                                  and market.get("industry_date", requested) == requested
+                                  and market.get("status", "available") == "available")
     if market is None:
         requested = requested or strategy.get("date", "")
         market = _frozen_market(source, requested) if source else {"status": "unavailable", "date": requested,
@@ -452,6 +549,9 @@ def context(query: str = "") -> dict:
     result = {"mode": options["mode"], "selection": options["selection"], "date": requested,
               "dates": market.get("dates", []) if options["mode"] == "latest" else dates,
               "market": market, "strategy": strategy, "warnings": warnings}
+    result["direct"] = direct
+    if (current or {}).get("verified_archive", {}).get("run"):
+        result["verified_archive"] = current["verified_archive"]
     result["context_revision"] = stable_hash(result)
     return result
 
@@ -465,34 +565,58 @@ def _latest_market(day: str | None = None) -> dict:
     return market_quotes.snapshot(day) if day and latest.get("dates") and day != latest.get("date") else latest
 
 
-def strategy(query: str = "") -> dict:
+def strategy(query: str = "", *, all_rows: bool = False) -> dict:
+    """The close writer can verify the whole pool once. HTTP requests remain paginated."""
     options = _options(query)
-    source, current = _open(options)
-    meta, dates = _strategy(source, current, options, options.get("date", ""))
+    _resolve_selection(options)
+    source, current, market = _live_source(options)
+    requested = options.get("date") or (market or {}).get("date") or ""
+    meta, dates = _strategy(source, current, options, requested)
     table = options.get("table", "positions")
-    day = options.get("date") or meta.get("date", "")
+    day = requested or meta.get("date", "")
     frame, status, reason, basis = pd.DataFrame(), "available", None, "sealed_ledger"
+    summary = None
+    close = (current or {}).get("close")
+    bound = market_close.detail(meta, close, table, day) if close and day in dates else None
     if source is None or day not in dates:
         status, reason = "unavailable", "所选日期没有该账户的封存记录。"
+    elif bound is not None:
+        frame, status, reason = bound
+        basis = "published_close"
+    elif table == "plan":
+        status, reason = "unavailable", "该回测没有已发布的次日预案。"
     elif table in {"candidates", "targets"}:
         account = meta["account"]
         frame = _decision(source, account, "decision_candidates" if table == "targets" else "selection_candidates", day)
-        if frame is None:
-            frame = _decision(source, account, "decision_candidates", day)
         parts = _decision(source, account, "score_components", day)
-        if table == "candidates" and (frame is None or frame.empty) and parts is not None:
+        if table == "candidates" and (frame is None or frame.empty) and parts is not None and not parts.empty:
             frame = parts.copy()
             finite = pd.to_numeric(frame["score"], errors="coerce").map(lambda value: pd.notna(value) and abs(value) != float("inf"))
             if "signal_eligible" in frame:
                 finite &= frame["signal_eligible"].eq(True)
             frame = frame.loc[finite]
-            basis, reason = "scores_only", "以下为当日有效评分；非调仓日不生成新的购买目标。"
+            basis, reason = "scores_only", "以下为当日有效评分，调仓目标请查看历史调仓记录。"
+        elif table == "candidates" and frame is None:
+            # Legacy decision lists can contain just the selected stocks. They are never a ranking universe.
+            frame = _decision(source, account, "decision_candidates", day)
+            if frame is not None:
+                frame = frame.drop(columns=["global_rank", "signal_eligible", "qualified"], errors="ignore")
+                basis, reason = "shortlist_only", "仅有归档候选记录，缺少全池评分。"
         elif frame is not None and parts is not None and not frame.empty:
             keys = ["date", "stock", *(["fold"] if "fold" in frame and "fold" in parts else [])]
             extra = [name for name in parts if name not in frame]
             frame = frame.join(parts.set_index(keys)[extra], on=keys, validate="one_to_one")
         if frame is None:
             frame, status, reason = pd.DataFrame(), "unavailable", meta["candidate_reason"]
+        elif table == "candidates" and not frame.empty and {"stock", "score"}.issubset(frame):
+            handover = bool(meta.get("handover"))
+            frame, summary = score_snapshot.enrich(frame, source, account, dates, day,
+                                                    handover=handover, decision=_decision)
+            if basis == "shortlist_only":
+                frame["comparison_reason"] = "缺少全池评分"
+            if handover:
+                # The incoming model's replay is not yesterday's published account.
+                frame = frame.rename(columns={key: "replay_" + key for key in _CHANGES})
         elif table == "targets":
             if "target_weight" in frame:
                 frame = frame.loc[frame["target_weight"].gt(0)]
@@ -509,6 +633,19 @@ def strategy(query: str = "") -> dict:
         frame = frame.loc[frame["industry"].eq(options["industry"])]
     elif options.get("industry") and not frame.empty:
         frame, status, reason = pd.DataFrame(), "unavailable", "该候选档案没有同日行业归属，不能按行业筛选。"
+    if summary is not None and "score_status" in frame:
+        counts = frame["score_status"].value_counts()
+        summary["scope_counts"] = {key: int(counts.get(key, 0)) for key in _SCORE_STATES}
+        if "window_warning" in frame:
+            summary["window_warnings"] = int(frame.window_warning.notna().sum())
+        if {"rag_weight_pct", "effective_rag_weight_pct"}.issubset(frame):
+            enabled = frame.loc[frame["rank"].notna() & frame["rag_weight_pct"].gt(0), "effective_rag_weight_pct"]
+            if not enabled.empty and enabled.notna().all():
+                summary["scope_rag_coverage"] = float(enabled.gt(0).mean())
+        if options.get("score_status"):
+            frame = frame.loc[frame["score_status"].eq(options["score_status"])]
+    elif options.get("score_status") and not frame.empty:
+        frame, status, reason = pd.DataFrame(), "unavailable", "该归档没有评分状态，无法按状态筛选。"
     frame = frame.copy()
     if {"rag_weight_pct", "fallback_reason"}.issubset(frame):
         # Earlier ledgers marked missing cases even for explicitly disabled RAG.
@@ -516,29 +653,45 @@ def strategy(query: str = "") -> dict:
         frame.loc[inactive, "fallback_reason"] = "rag_disabled"
     if "stock" not in frame and "symbol" in frame:
         frame["stock"] = frame["symbol"]
-    if "score" in frame:
-        frame = frame.sort_values("score", ascending=False, kind="stable")
-    fields = [key for key in ("stock", "industry", "score", "decision_score", "rank", "knn_rank", "multimodal_rank",
+    if "score" in frame and table in {"candidates", "targets"}:
+        frame = frame.sort_values(["score", "stock"], ascending=[False, True], kind="stable")
+    fields = [key for key in ("stock", "name", "industry", "score", "decision_score", "rank", "rank_from", "rank_to",
+                              *_CHANGES, *("replay_" + key for key in _CHANGES), "comparison_reason",
+                              "score_status", "score_label", "window_bars", "window_required", "window_reset_date", "window_warning",
+                              "rag_reason", "knn_rank", "multimodal_rank",
                               "rag_rank", "rag_weight_pct", "effective_rag_weight_pct", "knn_contribution",
                               "multimodal_contribution", "rag_contribution", "fallback_reason",
                               "rag_neighbors", "rag_case_ids", "rag_latest_label_end",
-                              "target_weight", "shares", "market_value", "position_state",
+                              "target_weight", "shares", "market_value", "position_state", "weight", "return_pct",
+                              "pnl", "cost_price", "execution_date", "delta_shares", "amount", "estimated_fee",
+                              "estimated_slippage",
                               "mark_date", "side", "action", "status", "selection_reason", "reason", "signal_date", "date",
                               "requested_shares", "filled_shares", "price", "execution_price", "fee", "fold") if key in frame]
-    pages = max(1, (len(frame) + _PAGE_SIZE - 1) // _PAGE_SIZE)
+    page_size = max(1, len(frame)) if all_rows else _PAGE_SIZE
+    pages = max(1, (len(frame) + page_size - 1) // page_size)
     page = min(int(options["page"]), pages)
-    rows = frame.iloc[(page - 1) * _PAGE_SIZE:page * _PAGE_SIZE]
+    rows = frame.iloc[(page - 1) * page_size:page * page_size]
     labels = {"stock": "股票", "industry": "行业", "score": "综合分", "rank": "排名", "target_weight": "目标权重",
               "shares": "持仓股数", "market_value": "持仓市值", "position_state": "持仓状态", "side": "方向",
               "action": "动作", "status": "状态", "signal_date": "信号日", "date": "日期", "reason": "原因",
               "knn_rank": "KNN 排名分", "multimodal_rank": "多模态排名分", "rag_rank": "RAG 排名分"}
     labels.update(rag_neighbors="近邻数", rag_case_ids="案例编号", rag_latest_label_end="近邻标签截止")
+    labels.update(score_status="评分类型", score_label="评分状态", comparison_reason="比较说明",
+                  replay_previous_rank="同版上日排名", replay_previous_score="同版上日综合分",
+                  replay_rank_change="排名变化", replay_score_change="分数变化",
+                  rank_from="同分序位起", rank_to="同分序位止", window_bars="有效日线数",
+                  window_required="所需日线数", window_reset_date="窗口重置日", rag_reason="RAG 检索结果")
+    labels.update(name="名称", previous_rank="前日排名", rank_change="排名提升", previous_score="前日评分",
+                  score_change="评分变化", execution_date="预计执行日", weight="权重", return_pct="收益率",
+                  pnl="盈亏", cost_price="成本价", delta_shares="计划股数变化", amount="金额",
+                  estimated_fee="预计费用", estimated_slippage="预计滑点")
     columns = [{"key": key, "label": labels.get(key, key), "format": "percent" if key == "target_weight" else "text"}
                for key in fields]
     return {"context": meta, "date": day, "table": table, "status": status, "reason": reason, "basis": basis,
-            "columns": columns, "rows": _records(rows[fields]),
-            "pagination": {"page": page, "pages": pages, "total": len(frame), "page_size": _PAGE_SIZE},
-            "downloads": source.downloads(meta["account"]) if source and not isinstance(source, LegacySource) else
+            "columns": columns, "rows": _records(rows[fields]), "score_summary": summary,
+            "pagination": {"page": page, "pages": pages, "total": len(frame), "page_size": page_size},
+            "downloads": {} if table == "plan" or meta.get("continuous") else
+                         source.downloads(meta["account"]) if source and not isinstance(source, LegacySource) else
                          (source.selected.get("downloads", {}) if source else {})}
 
 
@@ -554,7 +707,7 @@ def industry(query: str = "") -> dict:
         if name not in {row["industry"] for row in available.get("industries", [])}:
             raise latent_api.RouteError(404, "unknown_market_industry", "所选交易日没有该行业的已核验行情。")
         return market_quotes.industry(options.get("date") or None, name)
-    source, _ = _open(options)
+    source, current = _open(options)
     if isinstance(source, LegacySource):
         from . import expert_sector
 
@@ -562,7 +715,7 @@ def industry(query: str = "") -> dict:
     if source is not None:
         from . import market_quotes
 
-        meta, _ = _strategy(source, None, options, options.get("date", ""))
+        meta, _ = _strategy(source, current, options, options.get("date", ""))
         if reference := market_quotes.frozen_reference(frozen_identity(source)):
             result = market_quotes.frozen_industry(reference, options.get("date") or meta["date"], name)
             result["rows"] = [row for row in result["rows"] if row["date"] >= meta["start"]]

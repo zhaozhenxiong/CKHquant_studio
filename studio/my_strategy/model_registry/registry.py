@@ -104,6 +104,11 @@ class ModelRegistry:
     def _migrate_legacy_json(self) -> None:
         if self.snapshot_path is None or not self.snapshot_path.exists():
             return
+        from .strategy_lifecycle import _v3_only
+
+        with self._connect() as conn:
+            if _v3_only(conn):
+                return
         if self.entries():
             return
         try:
@@ -415,6 +420,12 @@ class ModelRegistry:
         return True
 
     def champion(self, kind: str) -> ModelEntry | None:
+        # After cutover these rows are historical records, never fallback signals.
+        from .strategy_lifecycle import _v3_only
+
+        with self._connect() as conn:
+            if _v3_only(conn):
+                return None
         champions = self.entries(kind=kind, stage="champion")
         return champions[0] if champions else None
 

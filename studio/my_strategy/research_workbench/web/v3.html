@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="khquant-release" content="__KHQUANT_RELEASE__" />
+    <title>KHQuant · V3 量化研究工作台</title>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/v3.css" />
+    <link rel="stylesheet" href="/v3-structure.css" />
+    <link rel="stylesheet" href="/v3-stock.css" />
+    <link rel="stylesheet" href="/v3-history.css" />
+    <link rel="stylesheet" href="/v3-recap.css" />
+    <script defer src="/stock-research-chart.js"></script>
+    <script defer src="/v3-structure.js"></script>
+    <script defer src="/v3-stock.js"></script>
+    <script defer src="/v3-history.js"></script>
+    <script defer src="/v3-recap.js"></script>
+    <script defer src="/v3-intent.js"></script>
+    <script defer src="/v3.js"></script>
+  </head>
+  <body>
+    <div class="layout">
+      <aside class="sidebar">
+        <a class="brand" href="#daily" aria-label="KHQuant 收盘总览">
+          <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+          <span class="brand-name">KHQuant<small>量化研究工作台 · V3</small></span>
+        </a>
+        <button id="menu-toggle" type="button" aria-controls="main-navigation" aria-expanded="false">
+          全部栏目
+        </button>
+        <nav class="navigation" id="main-navigation" aria-label="工作台导航">
+          <details open>
+            <summary class="nav-group">每日决策</summary>
+            <a href="#daily" data-page="daily"
+              ><svg aria-hidden="true" viewBox="0 0 24 24">
+                <path d="M3 3h7v10H3zm11 0h7v6h-7zM3 17h7v4H3zm11-4h7v8h-7z" /></svg
+              >收盘总览</a
+            >
+            <a href="#portfolio" data-page="portfolio"
+              ><svg aria-hidden="true" viewBox="0 0 24 24">
+                <path d="M10 3a9 9 0 1 0 11 11H10zM14 2v8h8a9 9 0 0 0-8-8Z" /></svg
+              >组合与持仓</a
+            >
+            <a href="#risk" data-page="risk"
+              ><svg aria-hidden="true" viewBox="0 0 24 24">
+                <path d="M12 2 3 6v5c0 5 4 9 9 11 5-2 9-6 9-11V6zM12 8v4m0 4h.01" /></svg
+              >风险中心</a
+            >
+            <a href="#recap" data-page="recap"
+              ><svg aria-hidden="true" viewBox="0 0 24 24">
+                <path d="M4 5h16v16H4zM4 10h16M8 3v4m8-4v4M8 16l3 2 5-5" /></svg
+              >策略复盘</a
+            >
+          </details>
+          <details open>
+            <summary class="nav-group">我的组合</summary>
+            <a href="#intent" data-page="intent"
+              ><svg aria-hidden="true" viewBox="0 0 24 24">
+                <path d="M3 7h18v14H3zM8 7V3h8v4M3 12h18M10 11v3h4v-3" /></svg
+              >个人意向组合</a
+            >
+            <a href="#watch" data-page="watch"
+              ><svg aria-hidden="true" viewBox="0 0 24 24">
+                <path d="M12 2l3 6 7 1-5 5 1 7-6-3-6 3 1-7-5-5 7-1z" /></svg
+              >自选观察</a
+            >
+          </details>
+          <details open>
+            <summary class="nav-group">市场研究</summary>
+            <a href="#market" data-page="market"
+              ><svg aria-hidden="true" viewBox="0 0 24 24">
+                <path d="M3 3v18h18M6 14l5-6 4 4 6-8M16 4h5v5" /></svg
+              >市场</a
+            >
+            <a href="#stock-chart" data-page="stock-chart"
+              ><svg aria-hidden="true" viewBox="0 0 24 24">
+                <path d="M4 9h4v8H4zm2-5v5m0 8v4m9-15h4v8h-4zm2-4v4m0 8v5" /></svg
+              >个股与策略</a
+            >
+          </details>
+          <details open>
+            <summary class="nav-group">策略实验</summary>
+            <a href="#backtest" data-page="backtest"
+              ><svg aria-hidden="true" viewBox="0 0 24 24">
+                <path d="M3 5v5h5M3 10a9 9 0 1 1 1 7M12 7v5l3 2" /></svg
+              >策略回测</a
+            >
+            <a href="#allocation" data-page="allocation"
+              ><svg aria-hidden="true" viewBox="0 0 24 24">
+                <path d="M3 4h6v6H3zM3 14h6v6H3zM9 7h4v10H9m4-5h3m0-3h5v6h-5z" /></svg
+              >组合研究</a
+            >
+            <a href="#adaptive" data-page="adaptive"
+              ><svg aria-hidden="true" viewBox="0 0 24 24">
+                <path d="M3 6h5m4 0h9M3 12h12m4 0h2M3 18h2m4 0h12" />
+                <circle cx="10" cy="6" r="2" />
+                <circle cx="17" cy="12" r="2" />
+                <circle cx="7" cy="18" r="2" /></svg
+              >自适应进化</a
+            >
+            <a href="#expert" data-page="expert"
+              ><svg aria-hidden="true" viewBox="0 0 24 24">
+                <path d="M12 2 2 7l10 5 10-5zM2 12l10 5 10-5M2 17l10 5 10-5" /></svg
+              >模型与训练</a
+            >
+          </details>
+          <details open>
+            <summary class="nav-group">运行管理</summary>
+            <a href="#quality" data-page="quality"
+              ><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 13h5l3-9 4 16 3-7h5" /></svg
+              >数据与模型质量</a
+            >
+            <a href="#data" data-page="data"
+              ><svg aria-hidden="true" viewBox="0 0 24 24">
+                <ellipse cx="12" cy="6" rx="8" ry="3.4" />
+                <path d="M4 6v12a8 3.4 0 0 0 16 0V6M4 12a8 3.4 0 0 0 16 0" /></svg
+              >数据与任务</a
+            >
+            <a href="#settings" data-page="settings"
+              ><svg aria-hidden="true" viewBox="0 0 24 24">
+                <path d="M2 6h4m6 0h10M2 18h10m6 0h4" />
+                <circle cx="9" cy="6" r="3" />
+                <circle cx="15" cy="18" r="3" /></svg
+              >系统设置</a
+            >
+          </details>
+        </nav>
+        <div class="sidebar-footer">
+          <span class="footer-dot" aria-hidden="true"></span>
+          <div>A 股日频研究<small>本地模拟 · 无实盘下单</small></div>
+        </div>
+      </aside>
+      <main class="workspace">
+        <header>
+          <div id="stamp">正在核验日结回执…</div>
+          <div class="toolbar">
+            <button id="theme" aria-label="切换明暗主题">◐</button><button id="refresh">↻ 刷新</button>
+          </div>
+        </header>
+        <div class="main">
+          <div class="heading">
+            <h1 id="title">收盘总览</h1>
+            <div id="tag"></div>
+          </div>
+          <div id="view" aria-live="polite"></div>
+        </div>
+      </main>
+    </div>
+    <div id="toast" hidden role="status"></div>
+  </body>
+</html>

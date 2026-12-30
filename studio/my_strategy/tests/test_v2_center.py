@@ -36,11 +36,59 @@ def test_view_requires_completed_unchanged_summary(view):
 
 
 @pytest.mark.parametrize("query", ["date=2026-01-01", "symbol=../../", "symbol=002156.SZ&date=2026-02-29",
-                                  "symbol=002156.SZ&symbol=002436.SZ", "alias=production"])
+                                  "symbol=002156.SZ&symbol=002436.SZ", "alias=production",
+                                  "market_date=2026-02-29", "market_date=2026-12-21&symbol=002156.SZ",
+                                  "market_date=2026-12-21&industry=../../"])
 def test_read_invalid_inputs(query):
     with pytest.raises(center.latent_api.RouteError) as error:
         center.read_view(query)
     assert error.value.status == 400
+
+
+def test_market_date_uses_verified_daily_files_and_exact_preceding_session(view, monkeypatch, tmp_path):
+    from my_strategy.research_workbench import expert_config, stock_chart_api, stock_score_v2, stock_score_v2_tail
+
+    folder, pointer = view
+    path = folder / center.REPORT
+    write_json(path, center.latent_api._read(path) | {"as_of": "2026-12-11"})
+    pointer["report_sha256"] = center.expert_replay._sha(path)
+    write_json(folder / "status.json", pointer)
+    write_json(center.CURRENT, pointer)
+    sessions = ("2026-12-11", "2026-12-14", "2026-12-15", "2026-12-16")
+    monkeypatch.setattr(stock_chart_api, "_calendar", lambda: sessions)
+    stocks = ["002156.SZ", "002436.SZ", "000001.SZ"]
+    monkeypatch.setattr(stock_chart_api, "_roster_names", lambda: {stocks[0]: "甲"})
+    history = tmp_path / "industries.csv"
+    pd.DataFrame({"stock": stocks, "source": "test", "version": "1", "industry": "A01",
+                  "effective_from": sessions[0], "available_at": [sessions[0], sessions[0], sessions[-1]]}).to_csv(history)
+    monkeypatch.setitem(expert_config._ARCHIVE, "classification", history)
+    scores = pd.DataFrame({"stock": stocks, "date": pd.Timestamp(sessions[0]), "regime": [.6, .9, .4],
+                           "rank": [2, 1, 3], "state": "震荡", "rag_rank": [None, .2, .9],
+                           "regime_knn_weight": .4, "regime_multi_weight": .4, "regime_rag_weight": .1,
+                           "regime_trend_weight": .1})
+    frozen, tail = folder / "frozen.parquet", folder / "tail.parquet"
+    scores.to_parquet(frozen)
+    scores.assign(date=pd.Timestamp(sessions[1]), regime=[.7, .7, .8], rank=[2, 2, 1]).to_parquet(tail)
+    meta = {"start": "2026-05-14", "end": sessions[0], "run_id": "f", "base_run_id": pointer["run_id"]}
+    monkeypatch.setattr(stock_score_v2, "load", lambda data: (frozen, None, meta))
+    monkeypatch.setattr(stock_score_v2_tail, "load", lambda *_: (tail, None, {
+        "start": sessions[1], "end": sessions[1], "run_id": "t"}))
+    result = center.read_view("market_date=2026-12-14&industry=A01")
+    assert result["status"] == "ready" and result["tail_run_id"] == "t"
+    market = result["market"]
+    assert market["date"] == sessions[1] and market["segment"] == "tail" and market["eligible"] == 3
+    assert market["coverage"] == pytest.approx(2 / 3)
+    assert market["top"][0]["stock"] == stocks[2] and market["top"][0]["rank_change"] == 2
+    assert [r["stock"] for r in market["industry_top"]] == stocks[:2]
+    assert [r["industry_rank"] for r in market["industry_top"]] == [1, 1]
+    assert market["industry_top"][0]["score_change"] == pytest.approx(.1)
+    assert market["industry_top"][0]["name"] == "甲"
+    json.dumps(result, allow_nan=False)
+    for date in ("2026-12-13", sessions[2]):
+        missing = center.read_view("market_date=" + date)
+        assert missing["status"] == "unavailable" and "market" not in missing
+    meta["base_run_id"] = "other"
+    assert center.read_view("market_date=2026-12-14")["status"] == "unavailable"
 
 
 def test_stock_query_is_as_of_and_fails_closed_on_label_change(view, monkeypatch):
@@ -129,6 +177,7 @@ def test_ledger_binds_run_cost_mode_and_signal_clock(view):
 
 def test_worker_retries_interrupted_once_and_reports_second_failure(tmp_path, monkeypatch):
     request = {"round_id": "r", "model_id": "m"}
+    monkeypatch.setattr(center, "CURRENT", tmp_path / "current.json")
     monkeypatch.setattr(pipeline, "HOME", tmp_path)
     monkeypatch.setattr(pipeline, "QUEUE", tmp_path / "queue.json")
     monkeypatch.setattr(pipeline, "pending", lambda: request)
@@ -147,6 +196,87 @@ def test_worker_retries_interrupted_once_and_reports_second_failure(tmp_path, mo
     assert center.latent_api._read(pipeline.QUEUE)["state"] == "failed"
 
 
+def test_prior_close_has_first_slot_until_recovered_or_exhausted(tmp_path, monkeypatch):
+    from my_strategy.research_workbench import stock_score_refresh as refresh
+
+    monkeypatch.setattr(center, "CURRENT", tmp_path / "current.json")
+    monkeypatch.setattr(refresh, "QUEUE", tmp_path / "stock_refresh.json")
+    write_json(center.CURRENT, dict(status="completed", run_id="old"))
+    request = {"base": "old", "target": "2026-12-25"}
+    monkeypatch.setattr(refresh, "_pending", lambda: request)
+    assert pipeline._prior_close_pending()
+    job = dict(state="failed", attempt=1, request=request)
+    write_json(refresh.QUEUE, job | {"retry_at": 123})
+    assert pipeline._prior_close_pending()
+    write_json(refresh.QUEUE, job)
+    assert not pipeline._prior_close_pending()
+    write_json(refresh.QUEUE, job | {"state": "completed"})
+    assert not pipeline._prior_close_pending()
+    monkeypatch.setattr(refresh, "_pending", lambda: {})
+    assert not pipeline._prior_close_pending()
+
+
+def test_new_v2_is_staged_and_previous_pointers_survive_failed_publication(tmp_path, monkeypatch):
+    from my_strategy.research_workbench import stock_score_v2 as frozen, stock_score_v2_tail as daily
+
+    stage = tmp_path / "stage"
+    request = dict(model_id="winner", round_id="new")
+    day = "2026-12-25"
+    monkeypatch.setattr(pipeline, "HOME", tmp_path)
+    monkeypatch.setattr(pipeline, "pending", lambda: request)
+    monkeypatch.setattr(pipeline.evolution, "_latest_update", lambda: {})
+    monkeypatch.setattr(pipeline.evolution, "_ready_target", lambda _: day)
+    for obj, name in ((center, "center"), (frozen, "frozen"), (daily, "tail")):
+        monkeypatch.setattr(obj, "CURRENT", tmp_path / name)
+        write_json(obj.CURRENT, {"run_id": "old-" + name, "end": "2026-05-13"})
+    before = [obj.CURRENT.read_bytes() for obj in (center, frozen, daily)]
+    pointer = dict(run_id="new-center", round_id="new", end="2026-05-20")
+    data = dict(request, run_id="new-center", sources={"experts": "ok"})
+    base = dict(base_run_id="new-center", run_id="new-frozen", end=day)
+    def publish(round_id, *, stage, **runs):
+        assert round_id == "new" and runs == data["sources"]
+        write_json(stage / center.CURRENT.name, pointer)
+        return pointer["run_id"]
+    monkeypatch.setattr(center, "publish", publish)
+    monkeypatch.setattr(frozen, "_published", lambda stage=None: (data, pointer))
+    def fit(*, stage):
+        write_json(stage / frozen.CURRENT.name, base)
+        return base
+    monkeypatch.setattr(frozen, "run", fit)
+    monkeypatch.setattr(frozen, "load", lambda *a, **kw: (None, None, base))
+    monkeypatch.setattr(daily, "load", lambda *a, **kw: None)
+    def fail(path, value):
+        if path == center.CURRENT:
+            raise OSError("interrupted")
+        write_json(path, value)
+    with monkeypatch.context() as patch:
+        patch.setattr(pipeline, "pending", lambda: {})
+        assert pipeline._publish_automatic(request, data["sources"], stage) == ""
+    assert [obj.CURRENT.read_bytes() for obj in (center, frozen, daily)] == before
+    with monkeypatch.context() as patch:
+        patch.setattr(pipeline, "write_json", fail)
+        with pytest.raises(OSError, match="interrupted"):
+            pipeline._publish_automatic(request, data["sources"], stage)
+    assert [obj.CURRENT.read_bytes() for obj in (center, frozen, daily)] == before
+    def terminate(path, value):
+        if path == center.CURRENT:
+            raise KeyboardInterrupt()
+        write_json(path, value)
+    with monkeypatch.context() as patch:
+        patch.setattr(pipeline, "write_json", terminate)
+        with pytest.raises(KeyboardInterrupt):
+            pipeline._publish_automatic(request, data["sources"], stage)
+    assert center.latent_api._read(frozen.CURRENT) == base
+    with monkeypatch.context() as patch:
+        patch.setattr(pipeline, "pending", lambda: {})
+        pipeline.recover()
+    assert [obj.CURRENT.read_bytes() for obj in (center, frozen, daily)] == before
+    assert pipeline._publish_automatic(request, data["sources"], stage) == "new-center"
+    assert center.latent_api._read(center.CURRENT) == pointer
+    assert center.latent_api._read(frozen.CURRENT) == base
+    assert not center.latent_api._read(daily.CURRENT)
+
+
 def test_scheduler_only_uses_new_sealed_ready_archive(tmp_path, monkeypatch):
     monkeypatch.setattr(center, "CURRENT", tmp_path / "current.json")
     monkeypatch.setattr(pipeline.expert_retraining, "_read", lambda: {"state": "completed"})
@@ -159,6 +289,29 @@ def test_scheduler_only_uses_new_sealed_ready_archive(tmp_path, monkeypatch):
     assert not pipeline.pending()
     live["training_enabled"] = True
     write_json(center.CURRENT, {"round_id": "r"})
+    assert not pipeline.pending()
+
+
+@pytest.mark.parametrize("phase", ["waiting_publication", "decided"])
+def test_direct_research_waits_for_matching_active_winner_before_refresh(tmp_path, monkeypatch, phase):
+    monkeypatch.setattr(center, "CURRENT", tmp_path / "current.json")
+    monkeypatch.setattr(pipeline.expert_retraining, "_read", lambda: {"state": "completed"})
+    request = {"round_id": "new", "model_id": "best"}
+    item = request | {"status": "completed", "direct": True, "package_id": "new-package"}
+    state = {"rag_round": {"round_id": "new"}, "candidate_replay": item,
+             "state": phase, "training_enabled": True, "rag_round_enabled": True}
+    monkeypatch.setattr(pipeline.evolution, "_state", lambda: state)
+    actual = {"state": "active", "round_id": "new", "active_package_id": "new-package", "package_id": "new-package"}
+    monkeypatch.setattr(pipeline.evolution, "publication_progress",
+                        lambda saved: saved | {"direct_release": actual, "state": "decided"})
+    assert pipeline.pending() == request
+    for key, bad in [("state", "pending"), ("state", "blocked"), ("state", "paused"),
+                     ("round_id", "rollback"), ("active_package_id", "other"), ("package_id", "old")]:
+        original = actual[key]
+        actual[key] = bad
+        assert not pipeline.pending()
+        actual[key] = original
+    write_json(center.CURRENT, {"round_id": "new"})
     assert not pipeline.pending()
 
 

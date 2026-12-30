@@ -95,6 +95,46 @@ view.rag_round.release = {decision:'activated'};
 assert.match(display(view), /已晋升生产/);
 view.rag_round.release = {state:'evidence_incomplete',blockers:['cash']};
 assert.match(display(view), /现金/);
+view.direct_release={enabled:true,round_id:"executing"};
+view.rag_round.round_id="historical";
+view.rag_round.selected={mode:"standard",params:{rag_weight_pct:10}};
+view.enabled=true;
+view.promotion_effective=true;
+assert.doesNotMatch(display(view), /47|现金|普通全样本/);
+assert.match(display(view), /本轮第一名接管/);
+view.direct_release.round_id="historical";
+assert.match(display(view), /普通全样本.*47/);
 """
     file = Path(__file__).parents[1] / "research_workbench" / "web" / "expert.js"
+    subprocess.run(["node", "-e", script, str(file)], check=True)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node is required for the frontend contract")
+def test_daily_evaluation_does_not_relabel_an_older_round_as_the_execution_round():
+    script = r"""
+const assert = require("node:assert/strict");
+const js = require("node:fs").readFileSync(process.argv[1], "utf8");
+const draw = js.slice(js.indexOf("  function daily(report, run)"),js.indexOf("  function failed(message)"));
+const review={},drift={},arr=x=>x||[],text=String,count=String,note=String,card=(title,_,body)=>title+" "+body;
+const productionSummary=()=>{};
+let latestDaily;
+eval(draw + `
+const report={date:"2026-12-23",direct:{enabled:true,round_id:"pending",observation:{round_id:"live"}},
+  evolution:{round_id:"earlier",search:{winners:5,unique_winners:3}}};
+daily(report);
+assert.match(review.innerHTML,/历史研究结果.*live.*earlier/);
+assert.doesNotMatch(review.innerHTML,/pending|本轮研究结果/);
+report.evolution.execution_round_id="earlier";
+report.evolution.evaluation_scope="same_round";
+daily(report);
+assert.match(review.innerHTML,/执行轮次研究结果.*earlier/);
+report.evolution.evaluation_scope="historical";
+daily(report);
+assert.match(review.innerHTML,/历史研究结果/);
+report.evolution={};
+daily(report);
+assert.match(review.innerHTML,/待核验/);
+`);
+"""
+    file = Path(__file__).parents[1] / "research_workbench" / "web" / "expert4.js"
     subprocess.run(["node", "-e", script, str(file)], check=True)

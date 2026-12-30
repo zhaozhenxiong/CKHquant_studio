@@ -74,6 +74,34 @@ def _load(path, *, index_revision=REVISION):
     return scoring.load_daily_bundle(path, day=DAY, roster=ROSTER, index_revision=index_revision, index_day=DAY)
 
 
+def test_observation_binds_development_sources_and_label_cutoff(tmp_path, monkeypatch):
+    from my_strategy.research_workbench import rag_shadow
+
+    _write_bundle(tmp_path)
+    file = tmp_path / "manifest.json"
+    manifest = json.loads(file.read_text(encoding="utf-8"))
+    sources = {"feature_panel": "test fixture", "retrieval": "test fixture"}
+
+    def load():
+        file.write_text(json.dumps(manifest), encoding="utf-8")
+        return scoring.load_daily_bundle(tmp_path, day=DAY, roster=ROSTER, index_revision=REVISION,
+                                         index_day=DAY, frozen_sources=sources)
+
+    with pytest.raises(ValueError, match="开发版本"):
+        load()
+    monkeypatch.setattr(rag_shadow, "DEVELOPMENT_END", "2024-01-01")
+    manifest["retrieval_development_end"] = "2024-01-01"
+    assert len(load()[0]) == 2
+    sources["retrieval"] = "wrong panel"
+    with pytest.raises(ValueError, match="开发版本"):
+        load()
+    sources["retrieval"] = "test fixture"
+    monkeypatch.setattr(rag_shadow, "DEVELOPMENT_END", "2023-01-10")
+    manifest["retrieval_development_end"] = "2023-01-10"
+    with pytest.raises(ValueError, match="标签晚于"):
+        load()
+
+
 def test_same_day_bundle_has_reconciled_raw_market_and_benchmark(tmp_path):
     _write_bundle(tmp_path)
     rows, evidence = _load(tmp_path)

@@ -305,7 +305,8 @@ def _live_frames(root: Path, candidate: dict, day: str, raw: pd.DataFrame, forec
     return FrozenInputs(frame, sessions, returns, market, _roster(), {}), pd.concat(scores, ignore_index=True)
 
 
-def _capture(day: str, *, root: Path, update: dict | None = None, refresh_sources: bool = False) -> dict:
+def _capture(day: str, *, root: Path, update: dict | None = None, refresh_sources: bool = False,
+             frozen_sources: dict | None = None) -> dict:
     """Capture only the current candidate's verified post-close day."""
     root = root or store.root_path()
     day = store._day(day)
@@ -331,7 +332,7 @@ def _capture(day: str, *, root: Path, update: dict | None = None, refresh_source
         dates = store._data_dates()
         if dates["data_date"] != day or dates["index_date"] != day or not dates["index_revision"]:
             return _abstain(root, candidate, day, "日线与 RAG 索引当前版本未对齐。", **dates)
-        day_inputs = store.input_root() / day
+        day_inputs = (root / "inputs" if frozen_sources else store.input_root()) / day
         provided = day_inputs / "manifest.json"
         bundle = day_inputs if provided.is_file() else day_inputs / dates["index_revision"]
         if not (bundle / "manifest.json").is_file():
@@ -345,7 +346,8 @@ def _capture(day: str, *, root: Path, update: dict | None = None, refresh_source
             rag_shadow_inputs.prepare_bundle(bundle, day=day, now=store._now(), roster=_roster(),
                                              index_revision=dates["index_revision"])
         raw, evidence = load_daily_bundle(bundle, day=day, roster=candidate["identity"]["scope"],
-                                          index_revision=dates["index_revision"], index_day=day)
+                                          index_revision=dates["index_revision"], index_day=day,
+                                          **({"frozen_sources": frozen_sources} if frozen_sources else {}))
         forecasts = score_day(_scorer(candidate), raw, day)
         calendar = pd.DatetimeIndex(trading_sessions())
         next_sessions = calendar[calendar > pd.Timestamp(day)]
@@ -389,19 +391,20 @@ def _capture(day: str, *, root: Path, update: dict | None = None, refresh_source
 
 
 def capture(day: str, *, root: Path | None = None, update: dict | None = None,
-            refresh_sources: bool = False) -> dict:
+            refresh_sources: bool = False, frozen_sources: dict | None = None) -> dict:
     """Serialize candidate capture, preserving one published result per trading day."""
     root = root or store.root_path()
     if not (root / "routing.json").is_file():
         return {"status": "waiting", "message": "尚无已启用的影子研究候选。"}
     with _lock(root / "capture.lock"):
-        return _capture(day, root=root, update=update, refresh_sources=refresh_sources)
+        return _capture(day, root=root, update=update, refresh_sources=refresh_sources, frozen_sources=frozen_sources)
 
 
-def notify_update(result: dict) -> None:
+def notify_update(result: dict) -> dict | None:
     root = store.root_path()
     if not (root / "routing.json").is_file():
         return
     shadow = capture(result["target_date"], root=root, update=result, refresh_sources=True)
     if shadow["status"] == "abstain":
         store.LOG.warning("影子更新弃权。%s", shadow["message"])
+        return {"status": "skipped", "message": "影子更新弃权。" + shadow["message"]}

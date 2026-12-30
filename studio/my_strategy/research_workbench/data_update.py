@@ -18,6 +18,7 @@ import pandas as pd
 from my_strategy.data_manager.config import load_data_config
 from my_strategy.data_manager.updater import DailyUpdater
 from my_strategy.research_workbench import latent_api
+from my_strategy.research_workbench.runner import write_json as _write_result
 from my_strategy.storage.access_layer import get_data_access
 from my_strategy.storage.db_paths import raw_db_path
 
@@ -200,7 +201,8 @@ def _repair_incomplete(connection: sqlite3.Connection, updater: DailyUpdater, en
     """Refetch only the stocks missing from a session that is short of its peers."""
     repairs = []
     for gap in incomplete_sessions_from_counts(_session_counts(connection, end, limit), ratio=ratio):
-        excluded = skip | target_nontrading if gap["date"] == end else skip
+        excluded = (skip | target_nontrading if gap["date"] == end
+                    else skip | set(_confirmed_nontrading(gap["date"])))
         missing = [code for code in _missing_stocks(connection, gap["date"]) if code not in excluded]
         filled = failed = 0
         for code in missing:
@@ -222,15 +224,20 @@ def _repair_incomplete(connection: sqlite3.Connection, updater: DailyUpdater, en
     return repairs
 
 
-def _write_result(path: Path, result: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-    temporary.replace(path)
+def _failure_reason(message: str) -> str:
+    """Keep source diagnostics bounded and omit provider URLs and credentials."""
+    first = message.lower().split("|", 1)[0]
+    source = "腾讯" if first.startswith("tencent:") else "主源"
+    if any(reason in first for reason in ("timeout", "timed out", "超时", "秒内未返回")):
+        return source + "请求超时"
+    if "empty" in first or "无数据" in first:
+        return source + "无当日数据"
+    return source + "请求或核验失败"
 
 
 def run_update(job_id: str, end_date: str, result_path: Path, *, config: dict | None = None,
-               on_progress: Callable[[dict], None] | None = None, verbose: bool = True) -> dict:
+               on_progress: Callable[[dict], None] | None = None, verbose: bool = True,
+               staged_skips: dict[str, str] | None = None) -> dict:
     if not latent_api.ID.fullmatch(job_id):
         raise ValueError("更新任务编号无效。")
     target = datetime.strptime(end_date, "%Y-%m-%d").date().isoformat()
@@ -243,6 +250,8 @@ def run_update(job_id: str, end_date: str, result_path: Path, *, config: dict | 
     config = config if config is not None else load_data_config()
     updater = DailyUpdater(config)
     updater.confirmed_nontrading = _confirmed_nontrading(target)
+    pending = {s: reason for s, reason in (staged_skips or {}).items() if s not in updater.confirmed_nontrading}
+    updater.confirmed_nontrading.update(pending)
     updater.incremental_history_repairs = True
 
     def progress(processed: int, total: int, row: dict) -> None:
@@ -261,6 +270,10 @@ def run_update(job_id: str, end_date: str, result_path: Path, *, config: dict | 
     report = updater.update_pool(mode="db", end_date=target, progress=progress)
     if report.empty:
         raise ValueError("原始仓股票池为空，没有执行行情更新。")
+    # Reuse the downloader's skip mechanism but explicitly undo the published
+    # evidence label before recording anything or deciding whether raw is ready.
+    if pending:
+        report.loc[report["code"].isin(pending) & report["status"].eq("skipped"), "source"] = "staged_nontrading"
     summary = get_data_access().record_data_update(
         update_id=job_id,
         started_at=started_at,
@@ -274,6 +287,7 @@ def run_update(job_id: str, end_date: str, result_path: Path, *, config: dict | 
     last_dates = report.get("last_date", pd.Series(dtype=str)).astype(str)
     cache_hits = report.get("cache_hit", pd.Series(False, index=report.index)).eq(True)
     verified_no_trade = statuses.eq("skipped") & report.get("source", pd.Series("", index=report.index)).eq("verified_nontrading")
+    staged_no_trade = statuses.eq("skipped") & report["code"].isin(pending)
     target_unverified = report.get("target_trade_valid", pd.Series(True, index=report.index)).eq(False)
     repairs: list[dict] = []
     if bool(config.get("update", {}).get("repair_incomplete", True)):
@@ -282,7 +296,7 @@ def run_update(job_id: str, end_date: str, result_path: Path, *, config: dict | 
         with closing(_connection()) as connection:
             repairs = _repair_incomplete(
                 connection, updater, target, sleep_seconds=repair_sleep, skip=failed_codes,
-                target_nontrading=frozenset(report.loc[verified_no_trade, "code"].astype(str)),
+                target_nontrading=frozenset(report.loc[verified_no_trade | staged_no_trade, "code"].astype(str)),
             )
         if repairs and verbose:
             print(PROGRESS_PREFIX + json.dumps({"repair": repairs}, ensure_ascii=False), flush=True)
@@ -303,7 +317,9 @@ def run_update(job_id: str, end_date: str, result_path: Path, *, config: dict | 
     elif reached and target_success:
         status = "partial"
         missing = len(report) - target_success - int(verified_no_trade.sum())
-        message = f"原始行情已部分更新至 {target}，{missing} 只股票仍缺有效日线。"
+        message = f"原始行情已部分更新至 {target}，{missing - int(staged_no_trade.sum())} 只股票仍待补采。"
+        if staged_no_trade.any():
+            message += f" {int(staged_no_trade.sum())} 只暂存无交易，待发布后复核。"
         if remaining:
             days = "、".join(f"{item['date']}（{item['stocks']} 只）" for item in remaining)
             message += f"交易日 {days} 低于近期水平，未能补齐。"
@@ -326,7 +342,9 @@ def run_update(job_id: str, end_date: str, result_path: Path, *, config: dict | 
         "started_at": started_at,
         "finished_at": latent_api._timestamp(),
         "summary": {**summary, "target_success": target_success, "cache_hits": int(cache_hits.sum()),
-                    "verified_no_trade": int(verified_no_trade.sum())},
+                    "verified_no_trade": int(verified_no_trade.sum()), "staged_no_trade": int(staged_no_trade.sum())},
+        "download_errors": {str(row["code"]): _failure_reason(str(row.get("error_msg", "")))
+                            for row in report.loc[statuses.eq("failed")].to_dict("records")},
         "before": before,
         "after": after,
         "validation": validation,
@@ -347,6 +365,9 @@ def main() -> int:
     parser.add_argument("--end-date", required=True)
     parser.add_argument("--result", required=True, type=Path)
     args = parser.parse_args()
+    from my_strategy.cli import require_legacy_command
+
+    require_legacy_command()
     from my_strategy.research_workbench.market_update import update_lock
 
     with update_lock():

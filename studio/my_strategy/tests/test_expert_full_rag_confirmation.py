@@ -160,3 +160,43 @@ def test_prospective_checks_derive_facts_and_old_ledgers_cannot_claim_risk(fixtu
     legacy = confirmation.verified_report(root.name)
     result = checks.prospective_checks(legacy, record)
     assert result["cash"] and result["independent_oos"] and not result["risk_constraints"]
+
+
+def test_v2_same_day_implementation_change_invalidates_observation(fixture, monkeypatch):
+    root, close = fixture
+    record = confirmation._round(root.name)
+    record["selection_policy"] = confirmation.policy.freeze()
+    record["selected"]["weight_policy"] = confirmation.policy.VERSION
+    monkeypatch.setattr(confirmation.policy, "implementation", lambda: "another")
+    day = "2026-12-10"
+    result = confirmation.advance(root.name, day, market_update=close(day))
+    assert result["policy_changed"] and result["status"] == "blocked"
+    assert not (root / "confirmation-observations").exists()
+
+
+def test_v2_seals_both_real_cost_arms_and_reconciles_all_three_ledger_sets(fixture, monkeypatch):
+    from my_strategy.model_registry import expert_full_rag_release as release
+    from my_strategy.research_workbench import expert_lifecycle_checks as checks
+
+    root, close = fixture
+    record = confirmation._round(root.name)
+    record.update(selection_policy=confirmation.policy.freeze(), confirmation_sessions=20)
+    record["selected"]["weight_policy"] = confirmation.policy.VERSION
+    record["selected"]["params"]["knn_weight_pct"] = 0
+    record["incumbent"]["params"] = dict(record["incumbent"]["params"], knn_weight_pct=60)
+    sessions = pd.bdate_range("2026-12-10", periods=20)
+    monkeypatch.setattr(confirmation, "trading_sessions", lambda: sessions)
+    for day in sessions.strftime("%Y-%m-%d"):
+        result = confirmation.advance(root.name, day, market_update=close(day))
+    assert result["status"] == "completed"
+    report = confirmation.verified_report(root.name)
+    assert report["costs"] == {"normal": 1., "double": 2., "stress": 3.}
+    assert report["baseline"]["stress"]["trade_rows"] and report["selected"]["stress"]["trade_rows"]
+    assert report["observations"][0]["implementation"] == record["selection_policy"]["implementation"]
+    # The only active leg has identical ranks in the fixture. Zero KNN cannot bypass the quality gate.
+    assert not checks._knn_dispersion_verified(root, report)
+    assert not release._prospective_returns(report)["promotion_gate"]["passed"]
+    report["selected"]["stress"]["max_drawdown"] -= .1
+    write_json(root / confirmation.REPORT, report)
+    with pytest.raises(ValueError, match="风险比"):
+        confirmation.verified_report(root.name)

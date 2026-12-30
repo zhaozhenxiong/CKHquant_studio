@@ -33,22 +33,24 @@ def components(frame: pd.DataFrame, tables: dict, arm: str, model: dict) -> pd.D
              if name in tables["rag"]]
     rows = rows.join(tables["rag"].set_index(KEYS)[extra], on=KEYS, validate="one_to_one")
     knn, multi = rows["knn_rank"], rows["multimodal_rank"]
-    valid = knn.between(0, 1, inclusive="right") & np.isfinite(knn)
+    internal = model["params"]["knn_weight_pct"]
+    rows["knn_weight_pct"] = internal
+    rows["base_score"] = panel.base_scores(knn, multi, internal)
+    valid = rows["base_score"].notna()
     rag = rows["rag_q50"].where(valid & np.isfinite(rows["rag_q50"]))
     if "rag_latest_label_end" in rows:
         paired = rag.notna()
         if not pd.to_datetime(rows.loc[paired, "rag_latest_label_end"]).lt(rows.loc[paired, "date"]).all():
             raise ValueError("RAG 案例标签必须严格早于信号日。")
     rows["rag_rank"] = rag.groupby(rows["date"]).rank(pct=True)
-    rows["base_score"] = panel.BlendPolicy(panel.BASE_KNN_WEIGHT).score(knn, multi)
     weight = model["params"]["rag_weight_pct"]
     rows["score"] = panel.blend(rows, tables["rag"], knn_weight_pct=model["params"]["knn_weight_pct"],
                                 rag_weight_pct=weight, fixed_expert_mix=True)
     rows["effective_rag_weight_pct"] = np.where(rows["rag_rank"].notna(), weight, 0)
     fraction = rows["effective_rag_weight_pct"] / 100
     both = multi.between(0, 1, inclusive="right") & np.isfinite(multi)
-    knn_fraction = panel.BASE_KNN_WEIGHT / 100
-    rows["knn_contribution"] = (knn * np.where(both, knn_fraction, 1.) * (1 - fraction)).where(valid)
+    knn_fraction = internal / 100
+    rows["knn_contribution"] = (knn.fillna(0.) * np.where(both, knn_fraction, 1.) * (1 - fraction)).where(valid)
     rows["multimodal_contribution"] = (multi * (1 - knn_fraction) * (1 - fraction)).where(valid & both, 0.)
     rows["rag_contribution"] = (rows["rag_rank"] * fraction).fillna(0.)
     rows["rag_weight_pct"] = weight

@@ -115,7 +115,8 @@ def _due(day: str, value: dict, force: bool) -> bool:
     if force or not value.get("completed_through"):
         return True
     sessions = trading_sessions()
-    return len(sessions[(sessions > value["completed_through"]) & (sessions <= day)]) >= value["interval_sessions"]
+    interval = value.get("interval_sessions", DEFAULT_INTERVAL_SESSIONS)
+    return len(sessions[(sessions > value["completed_through"]) & (sessions <= day)]) >= interval
 
 
 def _submit(mode: str, value: dict) -> dict:
@@ -145,10 +146,17 @@ def _panels(value: dict) -> dict:
     # never invalidates a long-running source fit or mixes two panel generations.
     for mode in ("standard", "trend"):
         cached = panels.get(mode)
-        if not cached or panel.metadata(cached)["index_revision"] != revision:
+        try:
+            report = panel.metadata(cached) if cached else {}
+        except (OSError, ValueError, latent_api.RouteError):
+            LOG.warning("训练评分缓存 %s 不可核验，将按原训练来源重建。", cached, exc_info=True)
+            report = {}
+        if report.get("index_revision") != revision or report.get("source_run_id") != value["jobs"][mode]:
             built = panel.build(source_run_id=value["jobs"][mode], expected_revision=revision)
             panels[mode] = built["run_id"]
             _save(value | {"panels": panels, "state": "scoring"})
+    if panel.index_revision() != revision:
+        raise ValueError("生成评分时索引发生变化，等待使用同一版索引重新核验。")
     return panels
 
 

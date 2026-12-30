@@ -7,11 +7,13 @@ from dataclasses import dataclass, fields
 from math import floor, isfinite
 from typing import Any, Callable
 
+import numpy as np
 import pandas as pd
 
 from my_strategy.execution import BrokerSimulator, CostModel, LedgerEntry, Order
 from my_strategy.execution.order import OrderSide
 
+from .allocation_policy import Allocation, Holding, exit_targets, resize
 from .market_evidence import MarketEvidence, execution_evidence_identity, load_market_evidence
 
 
@@ -202,20 +204,39 @@ def _targets(
     locked: set[str] | None = None,
     free_slots: int | None = None,
     allowed: set[str] | None = None,
+    allocation: Allocation | None = None,
+    held: set[str] | None = None,
+    close_out: set[str] | None = None,
+    candidates: pd.DataFrame | None = None,
 ) -> dict[str, float]:
     targets: dict[str, float] = {}
     boards: Counter[str] = Counter()
     industries: Counter[str] = Counter()
     weight = min(strategy.max_weight, (1 - strategy.cash_buffer) / strategy.top_n)
-    candidates = _qualified(known, strategy).sort_values(["score", "stock"], ascending=[False, True])
+    if candidates is None:
+        candidates = _qualified(known, strategy).sort_values(["score", "stock"], ascending=[False, True])
+    selected = {}
+    budget = 1 - strategy.cash_buffer
+    if free_slots is not None:
+        budget *= min(1., (len(locked or ()) + free_slots) / strategy.top_n)
     ranked = enumerate(candidates.itertuples(index=False), start=1)
-    if retained or locked:
+    if allocation and allocation.min_gap:
+        # The incumbent bonus is compared with each challenger independently.
+        # Keep the unadjusted score and rank in the evidence ledger.
+        ranked = sorted(ranked, key=lambda item: (
+            item[1].stock not in (locked or ()), item[1].stock not in (retained or ()),
+            -item[1].score - (allocation.min_gap if item[1].stock in held else 0.),
+            item[1].stock not in held, item[0],
+        ))
+    elif retained or locked:
         ranked = sorted(ranked, key=lambda item: (item[1].stock not in (locked or ()),
                                                  item[1].stock not in (retained or ()), item[0]))
     for rank, row in ranked:
         mark = marks.get(row.stock)
         target, exclusion = 0.0, ""
-        if allowed is not None and row.stock not in allowed:
+        if close_out and row.stock in close_out:
+            exclusion = "allocation_exit"
+        elif allowed is not None and row.stock not in allowed:
             exclusion = "outside_entry_batch"
         elif free_slots == 0 and row.stock not in (locked or ()):
             exclusion = "rotation_capacity"
@@ -223,13 +244,18 @@ def _targets(
             exclusion = "top_n_capacity"
         elif mark is None or mark.date != day:
             exclusion = "missing_same_day_mark"
+        elif allocation and row.stock not in held and (reason := allocation.blocks_entry(row)):
+            exclusion = reason
         else:
             room = min(weight, strategy.max_board_weight - boards[mark.board])
             if mark.industry is not None:
                 room = min(room, strategy.max_industry_weight - industries[mark.industry])
-            if room > 1e-12:
+            if allocation and room > 1e-12 and room + 1e-12 < allocation.min_weight:
+                exclusion = "below_min_weight"
+            elif room > 1e-12:
                 target = room
                 targets[row.stock] = room
+                selected[row.stock] = (rank, row)
                 if free_slots is not None and row.stock not in (locked or ()):
                     free_slots -= 1
                 boards[mark.board] += room
@@ -244,6 +270,12 @@ def _targets(
                 "industry": mark.industry if mark is not None else None,
                 "target_weight": target, "exclusion_reason": exclusion,
             })
+    if allocation and (allocation.weighting != "W0" or allocation.trend_action == "weight"):
+        targets = resize(allocation, selected, marks, strategy, budget)
+        if audit is not None:
+            for record in audit:
+                if record["stock"] in targets:
+                    record["target_weight"] = targets[record["stock"]]
     return targets
 
 
@@ -286,7 +318,9 @@ def _selection_rows(
         row = current.get(stock)
         raw_industry = getattr(row, "industry", None) if row is not None else None
         industry = _name(raw_industry) or _name(getattr(marks.get(stock), "industry", None)) or "unknown"
-        if not planned:
+        if day_reason == "ALLOCATION_EXIT" and stock in intents:
+            reason = day_reason
+        elif not planned:
             reason = "CONFIRMED_TREND_EXIT" if stock in intents else day_reason or "NOT_REBALANCE_DAY"
         elif stock in purchases:
             reason = "PURCHASE_CANDIDATE_PRE_CONCENTRATION"
@@ -541,6 +575,40 @@ def scaled_study_cost(cost_multiplier: float, base_cost_model: StudyCostModel | 
     )
 
 
+def _market_cache(cache, frame, market_status, roster, market_evidence):
+    """Bind an optional process-local cache to a single immutable market tape."""
+    sources = frame, market_status, roster, market_evidence
+    if cache:
+        if "sources" not in cache or any(a is not b for a, b in zip(cache["sources"], sources, strict=True)):
+            raise ValueError("market_cache belongs to different market inputs")
+        return cache["inputs"]
+    evidence = market_evidence if market_evidence is not None else load_market_evidence()
+    statuses = {} if market_status is None else {
+        (row.stock, pd.Timestamp(row.date)): (row.market_status, row.source)
+        for row in market_status.itertuples(index=False)
+    }
+    delisted = {} if roster is None else pd.to_datetime(roster["delist_date"]).dropna().to_dict()
+    inputs = evidence, statuses, delisted, {}
+    if cache is not None:
+        cache.update(sources=sources, inputs=inputs)
+    return inputs
+
+
+def _market_day(group, day, statuses, delisted, evidence):
+    """Store observed prices for this date only, never account state or carried marks."""
+    current = {} if group is None else {row.stock: row for row in group.itertuples(index=False)}
+    updates = {}
+    for stock, row in current.items():
+        status, _ = _market_status(stock, day, row, statuses, delisted, evidence)
+        has_trade = getattr(row, "has_trade_price", True)
+        volume = getattr(row, "volume", None)
+        if (status not in {"suspended", "delisted"} and pd.notna(has_trade) and has_trade
+                and (pd.isna(volume) or volume > 0) and _positive(row.trade_close)):
+            updates[stock] = Mark(float(row.trade_close), day, _name(getattr(row, "board", None)) or "unknown",
+                                  _name(getattr(row, "industry", None)))
+    return current, updates
+
+
 def simulate(
     frame: pd.DataFrame,
     scores: pd.Series,
@@ -562,6 +630,10 @@ def simulate(
     base_cost_model: StudyCostModel | None = None,
     market_evidence: MarketEvidence | None = None,
     progress: Callable[[int, int], None] | None = None,
+    capture_selection: bool = True,
+    market_cache: dict | None = None,
+    allocation: Allocation | None = None,
+    allocation_inputs: pd.DataFrame | None = None,
 ) -> dict[str, Any]:
     """Simulate a fresh account in one evaluation fold using raw daily prices.
 
@@ -578,6 +650,12 @@ def simulate(
     to risk limits. A defensive exposure overrides share preservation.
     A delayed entry buys half of new target weights, then rechecks eligibility
     before completing that same list. Both settings are off by default.
+    Disable capture_selection for repeated studies that need decision and
+    trade ledgers but not daily stock and sector selection diagnostics.
+    Reuse an initially empty market_cache only with the same immutable frame,
+    statuses, roster and evidence. It stores no account or signal information.
+    Allocation is opt-in. Any inputs (confidence, trend, volatility, risk)
+    must be known by the signal close and have exactly the frame index.
     """
     if len(sessions) < 2 or not sessions.is_monotonic_increasing or not sessions.is_unique:
         raise ValueError("Execution needs at least two unique, ordered evaluation sessions")
@@ -610,10 +688,22 @@ def simulate(
     exposure_by_day = exposure.astype(float).to_dict()
     cost = scaled_study_cost(cost_multiplier, base_cost_model)
     broker = BrokerSimulator(initial_cash=initial_cash, cost_model=cost, run_id=run_id)
-    evidence = market_evidence if market_evidence is not None else load_market_evidence()
+    evidence, statuses, delisted, market = _market_cache(market_cache, frame, market_status, roster, market_evidence)
     columns = [column for column in _EXECUTION_COLUMNS if column in frame]
-    rows = frame.loc[frame["date"].isin(sessions), columns].copy()
+    active = frame["date"].isin(sessions)
+    missing = sessions.difference(list(market))
+    fresh = {}
+    if len(missing):
+        needed = active if len(missing) == len(sessions) else frame["date"].isin(missing)
+        fresh = dict(tuple(frame.loc[needed, columns].groupby("date", sort=False)))
+    rows = frame.loc[active, [c for c in ("date", "stock", "signal_eligible") if c in frame]].copy()
     rows["score"] = scores.reindex(rows.index)
+    if allocation is not None:
+        allocation.attach(rows, frame.index, allocation_inputs, strategy)
+        if allocation.trend_action == "retain" and retain_rank is None:
+            raise ValueError("Trend retention requires retain_rank")
+    elif allocation_inputs is not None:
+        raise ValueError("Allocation inputs require an allocation policy")
     if daily_exit is not None:
         if (not daily_exit.index.equals(frame.index) or not daily_exit.index.is_unique
                 or not pd.api.types.is_bool_dtype(daily_exit.dtype)):
@@ -621,22 +711,25 @@ def simulate(
         rows["confirmed_exit"] = daily_exit.reindex(rows.index).fillna(False)
         rows["score"] = rows["score"].where(~rows["confirmed_exit"])
     by_day = {day: group for day, group in rows.groupby("date", sort=False)}
-    statuses = {} if market_status is None else {
-        (row.stock, pd.Timestamp(row.date)): (row.market_status, row.source)
-        for row in market_status.itertuples(index=False)
-    }
-    delisted = {} if roster is None else pd.to_datetime(roster["delist_date"]).dropna().to_dict()
     marks: dict[str, Mark] = {}
     detached: dict[str, tuple[int, Mark, str, str]] = {}
     pending: list[Intent] = []
     daily, positions, orders, selection, candidate_records = [], [], [], [], []
     decision_sessions, decision_candidates, decision_operations = [], [], []
     daily_exit_intents = set()
+    holdings: dict[str, Holding] = {}
+    entry_ranks: dict[str, int] = {}
+    events = []
     benchmark = float(initial_cash)
     for index, day in enumerate(sessions):
         date = day.date().isoformat()
         group = by_day.get(day)
-        current = {} if group is None else {row.stock: row for row in group.itertuples(index=False)}
+        if day in market:
+            current, updates = market[day]
+        else:
+            current, updates = _market_day(fresh.pop(day, None), day, statuses, delisted, evidence)
+            if market_cache is not None:
+                market[day] = current, updates
         previous_equity = daily[-1]["equity"] if daily else initial_cash
         fill_start = len(broker.ledger.entries)
         order_start = len(orders)
@@ -654,16 +747,7 @@ def simulate(
             state = _market_status(intent.stock, day, row, statuses, delisted, evidence)
             orders.append(_fill(intent, row, state, marks, broker, cost, day, strategy, evidence))
         pending = []
-        for stock, row in current.items():
-            status, _ = _market_status(stock, day, row, statuses, delisted, evidence)
-            has_trade = getattr(row, "has_trade_price", True)
-            volume = getattr(row, "volume", None)
-            if (status not in {"suspended", "delisted"} and pd.notna(has_trade) and has_trade
-                    and (pd.isna(volume) or volume > 0) and _positive(row.trade_close)):
-                marks[stock] = Mark(
-                    float(row.trade_close), day, _name(getattr(row, "board", None)) or "unknown",
-                    _name(getattr(row, "industry", None)),
-                )
+        marks.update(updates)
         listed_value = detached_value = 0.0
         stale_count = 0
         for stock, held in sorted(broker.positions.items()):
@@ -702,7 +786,7 @@ def simulate(
         eligible = rows.iloc[0:0] if group is None else group
         if "signal_eligible" in eligible:
             eligible = eligible.loc[eligible["signal_eligible"].eq(True)]
-        known = eligible.loc[eligible["score"].map(lambda value: pd.notna(value) and isfinite(value))]
+        known = eligible.loc[np.isfinite(eligible["score"].to_numpy(dtype=float, na_value=np.nan))]
         qualified = _qualified(known, strategy)
         day_exposure = exposure_by_day[day]
         followup = entry_delay > 0 and index % strategy.rebalance_days == entry_delay
@@ -739,13 +823,47 @@ def simulate(
             "order_records": len(orders) - order_start, "fill_count": len(fills),
         })
         targets: dict[str, float] = {}
+        held = {s for s, n in broker.positions.items() if n}
+        flagged = set()
+        if daily_exit is not None and group is not None:
+            flagged = held.intersection(group.loc[group["confirmed_exit"], "stock"])
+        cuts, weights = {}, {}
+        ranked = None
+        if allocation is not None:
+            ranked = qualified.sort_values(["score", "stock"], ascending=[False, True])
+            ranks = dict(zip(ranked.stock, range(1, len(ranked) + 1)))
+            holdings = {s: h for s, h in holdings.items() if s in held}
+            held_rows = {} if group is None else {
+                r.stock: r for r in group.loc[group.stock.isin(held)].itertuples(index=False)
+            }
+            for stock in sorted(held):
+                shares = broker.shares(stock)
+                mark = marks[stock]
+                if stock not in holdings:
+                    holdings[stock] = Holding(entry_ranks.get(stock), index, mark.price)
+                weights[stock] = shares * mark.price / (broker.cash + listed_value)
+                ceiling = holdings[stock].check(
+                    allocation, index, held_rows.get(stock), ranks.get(stock),
+                    mark.price if mark.date == day else None, shares,
+                )
+                if ceiling is not None:
+                    # A requested half-sale may be smaller than a full lot.
+                    # Remember the executable ceiling, even when the sale fails.
+                    desired = max(0, shares - floor(ceiling + 1e-9))
+                    remaining = shares - _lot_quantity(desired, mark.board, "SELL", shares)
+                    holdings[stock].cut_to = remaining
+                    cuts[stock] = weights[stock] * remaining / shares
+            entry_ranks = {}
         if planned:
             day_candidates: list[dict] = []
             retained = None
             if retain_rank is not None and broker.positions:
-                ranks = _candidate_ranks(known, strategy)
+                if allocation is None:
+                    ranks = _candidate_ranks(known, strategy)
                 retained = {stock for stock, shares in broker.positions.items()
                             if shares > 0 and ranks.get(stock, retain_rank + 1) <= retain_rank}
+            if allocation and allocation.trend_action == "retain":
+                retained = {s for s in retained or () if not held_rows[s].trend < allocation.trend_floor}
             locked = None
             batch = (index // stride) % rotation_batches
             if rotation_batches > 1:
@@ -754,6 +872,8 @@ def simulate(
                 known, marks, day, strategy, audit=day_candidates, retained=retained, locked=locked,
                 free_slots=strategy.top_n // rotation_batches if rotation_batches > 1 else None,
                 allowed=entry_names if followup else None,
+                allocation=allocation, held=held, close_out={s for s, w in cuts.items() if not w},
+                candidates=ranked,
             )
             if locked and locked_band is not None and day_exposure == 1:
                 targets = _rotation_targets(targets, locked, marks, broker, strategy, locked_band)
@@ -779,6 +899,11 @@ def simulate(
                         candidate["target_weight"] = targets.get(candidate["stock"], 0.0)
                         if candidate["target_weight"] == 0:
                             candidate["exclusion_reason"] = "target_exposure"
+            if cuts:
+                for record in day_candidates:
+                    stock = record["stock"]
+                    if stock in cuts and stock in targets:
+                        record["target_weight"] = targets[stock] = min(targets[stock], cuts[stock])
             if not known.empty:
                 pending = _plan(known, current, marks, broker, day, strategy, targets=targets)
             decision_candidates.extend(day_candidates)
@@ -797,14 +922,36 @@ def simulate(
                 selection_reason = "NO_TARGET_WEIGHTS"
             elif not pending:
                 selection_reason = "NO_ORDER_INTENTS"
+        if cuts and (not planned or known.empty) and index + 1 < len(sessions):
+            targets = exit_targets(allocation, strategy, weights, cuts | dict.fromkeys(flagged, 0.), marks, day, ranked,
+                                   (1 - strategy.cash_buffer) * day_exposure)
+            pending = _plan(known, current, marks, broker, day, strategy, targets=targets)
+            selection_reason = "ALLOCATION_EXIT"
+            if rotation_batches > 1:
+                slots = [assigned[s] for s in sorted(held - targets.keys()) if s in assigned]
+                for stock, slot in zip((s for s in targets if s not in held), slots):
+                    assigned[stock] = slot
         if daily_exit is not None and index + 1 < len(sessions):
-            exits = {stock for stock, shares in broker.positions.items()
-                     if shares and getattr(current.get(stock), "confirmed_exit", False)}
+            exits = flagged.copy()
             exits.difference_update(intent.stock for intent in pending)
             if exits:
                 added = _plan(known, current, marks, broker, day, strategy, targets={}, only_exits=exits)
                 daily_exit_intents.update((date, intent.stock) for intent in added)
                 pending = added + pending
+        if allocation is not None:
+            actions = {intent.stock: intent for intent in pending}
+            entry_ranks = {stock: ranks[stock] for stock in actions if stock not in held and stock in ranks}
+            for stock in sorted(held):
+                intent = actions.get(stock)
+                events.append({
+                    "signal_date": date, "stock": stock, "entry_rank": holdings[stock].entry_rank,
+                    "score_rank": ranks.get(stock), "holding_days": index - holdings[stock].first + 1,
+                    "score": held_rows[stock].score if stock in ranks else None,
+                    "shares": int(broker.shares(stock)), "actual_weight": weights[stock],
+                    "target_weight": intent.target_weight if intent else targets.get(stock, weights[stock]),
+                    "exit_reason": "confirmed_exit" if stock in flagged else allocation.exit_rule if stock in cuts else "",
+                    "action": intent.side if intent else "HOLD",
+                })
         if pending:
             decision_operations.extend({
                 "signal_date": date, "stock": intent.stock, "side": intent.side,
@@ -817,11 +964,12 @@ def simulate(
             selection[-1].update(
                 target_count=len(targets), intent_count=len(pending), selection_reason=selection_reason,
             )
-        candidate_records.extend(_selection_rows(
-            run_id=run_id, day=day, eligible=eligible, known=known, qualified=qualified,
-            targets=targets, pending=pending, broker=broker, current=current, marks=marks,
-            strategy=strategy, planned=planned, day_reason=selection_reason,
-        ))
+        if capture_selection:
+            candidate_records.extend(_selection_rows(
+                run_id=run_id, day=day, eligible=eligible, known=known, qualified=qualified,
+                targets=targets, pending=pending, broker=broker, current=current, marks=marks,
+                strategy=strategy, planned=planned, day_reason=selection_reason,
+            ))
         if progress is not None:
             progress(index + 1, len(sessions))
 
@@ -945,7 +1093,7 @@ def simulate(
             execution_price=pd.Series(dtype="float64"), fill_count=pd.Series(dtype="int64"),
             fill_shares=pd.Series(dtype="int64"), fill_fees=pd.Series(dtype="float64"),
         )
-    return {
+    result = {
         "metrics": metrics, "daily": daily_frame, "trades": trades,
         "orders": order_frame,
         "positions": pd.DataFrame(positions, columns=_POSITION_COLUMNS),
@@ -956,3 +1104,12 @@ def simulate(
         "decision_candidates": pd.DataFrame(decision_candidates, columns=_DECISION_CANDIDATE_COLUMNS),
         "decision_operations": operation_frame,
     }
+    if allocation is not None:
+        filled = order_frame.set_index(["signal_date", "stock"])["filled_shares"].to_dict()
+        for row in events:
+            row["filled_shares"] = filled.get((row["signal_date"], row["stock"]), 0)
+        result["allocation_events"] = pd.DataFrame(events, columns=[
+            "signal_date", "stock", "entry_rank", "score_rank", "holding_days", "score", "shares",
+            "actual_weight", "target_weight", "exit_reason", "action", "filled_shares",
+        ])
+    return result

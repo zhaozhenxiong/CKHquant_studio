@@ -84,6 +84,9 @@ def main() -> None:
         sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
 
     args = parse_args()
+    from my_strategy.cli import require_legacy_command
+
+    require_legacy_command()
     backtest_end = args.backtest_end or args.end
     run_context = create_run_context(
         task="train-models-backtest-fast",

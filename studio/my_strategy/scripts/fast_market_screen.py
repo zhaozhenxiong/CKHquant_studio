@@ -195,6 +195,9 @@ def summarize(df: pd.DataFrame, *, end_date: str, candidates: pd.DataFrame) -> d
 
 def main() -> None:
     args = parse_args()
+    from my_strategy.cli import require_legacy_command
+
+    require_legacy_command()
     db_path = raw_db_path()
     if not db_path.exists():
         raise FileNotFoundError(f"raw SQLite not found: {db_path}")

@@ -521,7 +521,8 @@ def _joint_bayesian_overview() -> dict:
     reference = None
     if supported and active.get("source_run_id") and active.get("release_id") and all(key in portfolio for key in keys):
         reference = expert_fallback.active_hybrid_fallback() if active.get("production_source") == "tuned_hybrid" else active
-    reason = "当前没有可核验的混合策略生产基线。"
+    reason = ("手动试验的旧版混合基线未启用。收盘自动进化使用独立的策略包。"
+              if active.get("production_source") == "strategy_dependency" else "当前没有可核验的混合策略生产基线。")
     start = end = None
     if reference and reference.get("source_run_id") == active["source_run_id"]:
         start = reference.get("analysis_start")
@@ -1026,7 +1027,7 @@ def _training_context() -> dict:
     """Show the research snapshot and registry lanes used by the training page."""
     from my_strategy.model_registry.expert_full_rag_release import COMPARISON_COST
     from my_strategy.model_registry.registry import default_registry
-    from . import expert_full_rag_panel, expert_joint_evolution, production_backtest
+    from . import direct_release, expert_full_rag_panel, expert_joint_evolution, production_backtest
     from .cli import _market
 
     release = current_strategy()
@@ -1050,6 +1051,7 @@ def _training_context() -> dict:
     candidate = current if is_candidate else production_backtest._current_rehearsal(registry)
     saved = expert_joint_evolution._state()
     round_state = saved.get("rag_round") or {}
+    direct = direct_release.context() if operational and operational.get("package_id") else {"enabled": False}
     dates = _study_defaults()["date_limits"]
     try:
         ready = bool(expert_full_rag_panel.index_revision())
@@ -1066,7 +1068,11 @@ def _training_context() -> dict:
             "label", "model_id", "start", "end", "scope_count", "confirmation_status"
         )} if candidate else None,
         "rag": {"index_ready": ready},
+        "direct": direct,
         "promotion": {
+            "enabled": direct["state"] != "paused", "cost": COMPARISON_COST,
+            "policy": direct["policy"], "status": direct["state"], "observation_only": True,
+        } if direct["enabled"] else {
             "enabled": bool(saved["enabled"] and saved["rag_round_enabled"] and saved["promotion_enabled"]),
             "cost": COMPARISON_COST, "minimum_gain": 0,
             **{key: round_state.get(key) for key in (
@@ -1403,6 +1409,14 @@ def handle_get(handler, path: str, query: str = "") -> bool:
         parts = path.removeprefix("/api/expert/").split("/")
         if parts == ["release"]:
             handler._json(200, chart_release())
+        elif parts == ["account-scores"]:
+            from . import score_context
+
+            try:
+                result = score_context.account_scores(query)
+            except ValueError as error:
+                raise RouteError(400, "invalid_account_score_query", str(error)) from error
+            handler._json(200, result)
         elif parts == ["research-v2"]:
             from .v2_center import read_view
 
@@ -1421,6 +1435,10 @@ def handle_get(handler, path: str, query: str = "") -> bool:
             from .expert_lifecycle import context
 
             handler._json(200, context())
+        elif parts == ["lifecycle", "recovery"] and not query:
+            from my_strategy.model_registry.strategy_lifecycle import recovery_context
+
+            handler._json(200, recovery_context())
         elif len(parts) == 2 and parts[0] == "backtest-archive" and parts[1] in _RAG_LEDGER_VIEWS | {"attribution"}:
             from . import production_backtest_visuals
 
@@ -1473,7 +1491,7 @@ def handle_get(handler, path: str, query: str = "") -> bool:
             model_id = params["model_id"][0]
             if "package_id" in params:
                 production_backtest_run.validate_package(params["package_id"][0], model_id)
-            config = production_backtest_run.configuration(model_id)
+            config = production_backtest_run.configuration(model_id, params.get("package_id", [None])[0])
             if "package_id" in params:
                 config["package_id"] = params["package_id"][0]
             handler._json(200, config)
@@ -1774,7 +1792,7 @@ def handle_post(handler, path: str) -> bool:
             return True
         elif path == "/api/expert/evolution/restore":
             from my_strategy.model_registry import strategy_lifecycle
-            from .expert_lifecycle import _refresh_market_views
+            from .expert_lifecycle import _refresh_market_views, rollback_preflight
 
             body = _json_body(handler, limit=256)
             selectors = {"expected_package_id", "expected_revision"}
@@ -1783,7 +1801,8 @@ def handle_post(handler, path: str) -> bool:
                         for key in ("expected_package_id", "expected_target_package_id"))
                         or type(body["expected_revision"]) is not int or body["expected_revision"] < 1):
                     raise RouteError(400, "invalid_release", "请指定生产策略包、版本序号和目标策略包。")
-                restored = strategy_lifecycle.rollback(**body)
+                current = {"package_id": body["expected_package_id"], "revision": body["expected_revision"]}
+                restored = strategy_lifecycle.rollback(**body, preflight=lambda target: rollback_preflight(target, current))
                 if restored["state"] == "rolled_back":
                     _refresh_market_views("production")
                     handler._json(200, restored)

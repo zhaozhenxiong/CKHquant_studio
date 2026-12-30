@@ -1,0 +1,68 @@
+#page-allocation { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+#page-allocation .page-head, #page-allocation .notification { margin: 0; }
+#page-allocation .panel-head, .alloc-line, .alloc-nav, .alloc-keys, .alloc-field {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px;
+}
+#page-allocation .panel-head, .alloc-line { justify-content: space-between; }
+#page-allocation .panel { overflow: hidden; }
+#page-allocation .table-scroll { max-height: 480px; }
+#page-allocation .table-scroll th { background: var(--paper); }
+#page-allocation .panel-inset, .alloc-watch, .alloc-nav, .alloc-field, .alloc-keys, .alloc-source {
+  color: var(--muted); font-size: 13px;
+}
+#page-allocation .panel-inset + .panel-inset { padding-top: 0; }
+#page-allocation .panel-head h2 { overflow-wrap: anywhere; }
+#page-allocation summary { cursor: pointer; color: var(--teal); }
+#page-allocation details { overflow-wrap: anywhere; }
+#page-allocation td details { min-width: 150px; max-width: 340px; white-space: normal; }
+#page-allocation .table-button[aria-pressed=true] { font-weight: 700; }
+.alloc-summary .metrics > div:first-child dd { color: var(--teal); font-size: 22px; }
+.alloc-summary .metrics + .panel-inset { padding-top: 0; }
+.alloc-watch { border-top: 1px solid var(--rule); padding: 11px 19px; justify-content: flex-start; }
+.alloc-watch strong { color: var(--ink); }
+.alloc-nav { gap: 6px; }
+.alloc-nav a { text-decoration: none; }
+.alloc-nav a[aria-current=page], .alloc-nav button[aria-pressed=true] { color: var(--teal); border-color: var(--teal); background: var(--mint); }
+.alloc-field:has([data-field=arm]) { max-width: 100%; }
+.alloc-field [data-field=arm] { max-width: min(100%, 27rem); }
+#page-allocation .alloc-watch a { margin-left: auto; }
+#page-allocation .alloc-source { overflow-wrap: anywhere; }
+.alloc-effect { display: inline-grid; align-items: center; gap: 8px; grid-template-columns: clamp(60px, 10vw, 150px) 62px; }
+.alloc-effect > span:first-child { position: relative; height: 8px; border-radius: 2px; background: var(--paper); }
+.alloc-effect > span:first-child::after { position: absolute; inset: -3px auto -3px 50%; width: 1px; background: var(--muted); content: ""; }
+.alloc-effect i { position: absolute; top: 0; height: 100%; background: var(--price-up); }
+.alloc-effect i[data-dir="-1"] { background: var(--price-down); }
+.alloc-field select { color: var(--ink); font-size: 13px; background: var(--surface); min-height: 34px; }
+.alloc-rate[data-dir="1"] { color: var(--price-up); }
+.alloc-rate[data-dir="-1"] { color: var(--price-down); }
+.alloc-keys { padding: 14px 19px 0; }
+.alloc-keys b { font-weight: 500; }
+.alloc-keys b::before { content: ""; background: var(--teal); display: inline-block; width: 16px; height: 6px; border-radius: 3px; margin: 0 6px 2px 0; }
+.alloc-chart { padding: 6px 19px 0; }
+.alloc-bars {
+  display: grid; grid-template-columns: 48px 14px minmax(0, 1fr) 72px;
+  align-items: center; padding-block: 8px; gap: 2px 6px; font-size: 13px;
+}
+.alloc-bars + .alloc-bars { border-top: 1px solid var(--rule); }
+.alloc-bars b { grid-row: span 2; }
+.alloc-bars > span { font-size: 11px; color: var(--muted); }
+.alloc-bars > strong { text-align: right; font-weight: 600; }
+.alloc-bars > div { position: relative; height: 9px; background: var(--paper); border-radius: 3px; }
+.alloc-bars > div::after { position: absolute; top: -6px; bottom: -6px; left: 50%; background: var(--muted); content: ""; width: 1px; }
+.alloc-bars i { position: absolute; height: 100%; background: var(--teal); border-radius: 2px; }
+.alloc-bars > div:last-of-type i, .alloc-keys b:last-child::before { background: var(--reference); }
+.alloc-source { padding: 0 4px; }
+.alloc-split { border-block: 1px solid var(--rule); }
+.alloc-split summary { padding: 12px 19px; }
+@media (max-width: 670px) {
+  #page-allocation .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #page-allocation .metrics > div { padding: 10px 12px; }
+  #page-allocation .metrics dd { font-size: 16px; }
+  .alloc-nav button, .alloc-nav a { flex: 1 1 35%; }
+  .alloc-keys, .alloc-chart, .alloc-watch { padding-inline: 12px; }
+  .alloc-bars { font-size: 12px; grid-template-columns: 36px 10px minmax(0, 1fr) 62px; }
+  #page-allocation :is(th, td):first-child { position: sticky; left: 0; }
+  #page-allocation td:first-child { background: var(--surface); }
+  #page-allocation th:first-child { z-index: 2; }
+  #page-allocation td details { min-width: 105px; max-width: 140px; }
+}

@@ -38,8 +38,16 @@ def _timestamp() -> str:
     return datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds")
 
 
-def _channel():
+def _session():
     if not hasattr(_LOCAL, "session"):
+        session = requests.Session()
+        session.trust_env = False
+        _LOCAL.session = session
+    return _LOCAL.session
+
+
+def _channel():
+    if not hasattr(_LOCAL, "decoder"):
         from akshare.stock.cons import hk_js_decode, zh_sina_a_stock_hist_url
         import py_mini_racer as mr
 
@@ -48,12 +56,9 @@ def _channel():
         with _DECODER_INIT_LOCK:
             decoder = mr.MiniRacer()
             decoder.eval(hk_js_decode)
-        session = requests.Session()
-        session.trust_env = False
-        _LOCAL.session = session
         _LOCAL.decoder = decoder
         _LOCAL.klc_url = zh_sina_a_stock_hist_url
-    return _LOCAL.session, _LOCAL.decoder, _LOCAL.klc_url
+    return _session(), _LOCAL.decoder, _LOCAL.klc_url
 
 
 def _vendor(stock: str) -> str:
@@ -61,10 +66,9 @@ def _vendor(stock: str) -> str:
     return exchange.lower() + code
 
 
-def _fetch(stock: str, start: str, end: str) -> tuple[list[dict], list[dict], dict]:
-    session, decoder, klc_url = _channel()
+def _factors(stock: str, end: str) -> tuple[list[dict], str]:
     vendor = _vendor(stock)
-    response = session.get(_FACTOR_URL.format(vendor), timeout=(5, 12))
+    response = _session().get(_FACTOR_URL.format(vendor), timeout=(5, 12))
     response.raise_for_status()
     prefix = re.match(r"\s*var\s+" + re.escape(vendor) + r"hfq\s*=\s*", response.text)
     if not prefix:
@@ -83,8 +87,12 @@ def _fetch(stock: str, start: str, end: str) -> tuple[list[dict], list[dict], di
         if day <= end:
             factors.append({"stock": stock, "effective_date": day, "hfq_factor": factor})
     factors.sort(key=lambda row: row["effective_date"])
-    factor_digest = sha256(response.content).hexdigest()
+    return factors, sha256(response.content).hexdigest()
 
+
+def _references(stock: str, start: str, end: str) -> tuple[list[dict], list[str]]:
+    session, decoder, klc_url = _channel()
+    vendor = _vendor(stock)
     response = session.get(klc_url.format(vendor), timeout=(5, 12))
     response.raise_for_status()
     if len(response.content) > 1_000_000:
@@ -95,23 +103,27 @@ def _fetch(stock: str, start: str, end: str) -> tuple[list[dict], list[dict], di
     decoded = decoder.call("d", key[1])
     if not isinstance(decoded, list):
         raise ValueError("Unexpected decoded Sina KLC payload")
-    reference = []
+    reference, invalid = [], []
     seen = set()
     for row in decoded:
         day = str(row.get("date", ""))[:10]
         if not start <= day <= end:
             continue
+        day = date.fromisoformat(day).isoformat()
         if day in seen:
             raise ValueError("Duplicate Sina KLC stock/date")
         seen.add(day)
         volume = row.get("volume")
         prices = [row.get(name) for name in _PRICES]
         if not isinstance(volume, (int, float)) or not math.isfinite(volume) or volume <= 0 or int(volume) != volume:
+            invalid.append(day)
             continue
         if any(not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0 for value in prices):
+            invalid.append(day)
             continue
         open_, high, low, close = prices
         if not low <= min(open_, close) <= max(open_, close) <= high:
+            invalid.append(day)
             continue
         amount = row.get("amount")
         if not isinstance(amount, (int, float)) or not math.isfinite(amount) or amount <= 0:
@@ -122,9 +134,31 @@ def _fetch(stock: str, start: str, end: str) -> tuple[list[dict], list[dict], di
         reference.append({"stock": stock, "date": day, **dict(zip(_PRICES, prices, strict=True)),
                           "volume": int(volume), "amount": amount, "preclose": preclose,
                           "source": "sina_klc_reported"})
-    status = {"stock": stock, "factor_rows": len(factors), "reference_rows": len(reference),
-              "factor_document_sha256": factor_digest, "status": "ok", "error": ""}
-    return factors, reference, status
+    return reference, invalid
+
+
+def _fetch(stock: str, start: str, end: str, *, hfq: bool = True, reference: bool = True
+           ) -> tuple[list[dict], list[dict], dict]:
+    """A failed document never discards the other provider's successful result."""
+    factors, prices, invalid_dates, factor_digest = [], [], [], ""
+    errors, details = {}, []
+    for source, requested in (("hfq", hfq), ("reference", reference)):
+        if not requested:
+            continue
+        try:
+            if source == "hfq":
+                factors, factor_digest = _factors(stock, end)
+            else:
+                prices, invalid_dates = _references(stock, start, end)
+        except Exception as exc:
+            # The JS decoder uses provider-specific exceptions. Keep the type
+            # and affected source, never persist request credentials or URLs.
+            errors[source] = "error" if isinstance(exc, OSError) else "invalid"
+            details.append(f"{source} {type(exc).__name__}")
+    status = {"stock": stock, "factor_rows": len(factors), "reference_rows": len(prices),
+              "factor_document_sha256": factor_digest, "status": "provider_error" if errors else "ok",
+              "errors": errors, "error": ", ".join(details), "invalid_dates": invalid_dates}
+    return factors, prices, status
 
 
 def _atomic_parquet(path: Path, frame: pd.DataFrame) -> None:
@@ -217,7 +251,14 @@ def _publish_tail_evidence(staging: Path, root: Path, version: str) -> Path:
             or Path(acquisition["raw_db_path"]).resolve() != raw_db_path().resolve()
             or any(_digest(staging / name) != acquisition["files"].get(name) for name in EVIDENCE_FILES)):
         raise ValueError("尾段采集证据不完整，或与配置的原始仓不一致。")
+    if "snapshot" in acquisition:
+        expected = (acquisition["snapshot"] or {}).get("files", {}).get(STATUS_FILE)
+        staged = staging / STATUS_FILE
+        if expected != (_digest(staged) if staged.is_file() else None):
+            raise ValueError("暂存的非交易证据已改变。")
     parent = active_tail_evidence(root) or root
+    if acquisition.get("parent") and acquisition["parent"] != str(parent):
+        raise ValueError("采集期间尾段版本变化，等待重新核验。")
     folder = root / "versions" / version
     folder.mkdir(parents=True, exist_ok=False)
     names = [*EVIDENCE_FILES]
@@ -240,6 +281,7 @@ def _publish_tail_evidence(staging: Path, root: Path, version: str) -> Path:
     manifest = folder / "manifest.json"
     _write_manifest(manifest, {
         "schema": "khquant_tail_evidence_v1", "version": version, "parent": str(parent.resolve()),
+        "checked_through": acquisition.get("checked_through"),
         "parent_sha256": previous, "appended_rows": appended, "created_at": _timestamp(),
         "acquisition": str(source_manifest.resolve()), "acquisition_sha256": _digest(source_manifest),
         "files": {name: _digest(folder / name) for name in names},
@@ -248,42 +290,89 @@ def _publish_tail_evidence(staging: Path, root: Path, version: str) -> Path:
     return folder
 
 
-def update_tail(start: str, end: str, output_dir: Path, *, threads: int = 6) -> dict:
-    roster = pd.read_csv(_ARCHIVE["roster"])
+def _sample(stocks: set[str]) -> set[str]:
+    """Use up to eight evenly spaced codes per market, only as a download trigger."""
+    selected = set()
+    for exchange in ("SZ", "SH", "STAR"):
+        group = sorted(code for code in stocks if (
+            "STAR" if code.startswith("68") else code[-2:]) == exchange)
+        selected.update(group[i * len(group) // 8] for i in range(8) if group)
+    return selected
+
+
+def update_tail(start: str, end: str, output_dir: Path, *, threads: int = 6, probe: bool = False,
+                missing: dict[str, set[tuple[str, str]]] | None = None) -> dict:
+    """Append only requested (stock, date) pairs to an isolated acquisition."""
+    roster = pd.read_csv(_ARCHIVE["roster"], dtype={"delist_date": "string"})
     stocks = sorted(roster.loc[roster["list_date"].le(end) & (
         roster["delist_date"].isna() | roster["delist_date"].gt(start)
     ), "stock"].astype(str))
+    if missing is not None:
+        needed = {stock for pairs in missing.values() for stock, _ in pairs}
+        stocks = [stock for stock in stocks if stock in needed]
     raw_warehouse = raw_db_path().resolve(strict=True)
     with closing(sqlite3.connect(raw_warehouse.as_uri() + "?mode=ro", uri=True)) as connection:
         connection.execute("BEGIN")
-        bars = _read_bars(connection, stocks, start, end)
+        bars = _read_bars(connection, stocks, start, end) if stocks else pd.DataFrame(
+            columns=["stock", "date", "has_trade_price", "volume"])
     bars["date"] = pd.to_datetime(bars["date"]).dt.strftime("%Y-%m-%d")
     bars = bars.loc[bars["has_trade_price"].eq(1) & bars["volume"].gt(0)].copy()
     factors: list[dict] = []
     reference: list[dict] = []
     statuses = []
-    with ThreadPoolExecutor(max_workers=threads) as pool:
-        jobs = {pool.submit(_fetch, stock, start, end): stock for stock in stocks}
-        for count, future in enumerate(as_completed(jobs), 1):
+    hfq_stocks = set(stocks) if missing is None else {code for code, _ in missing["hfq"]}
+    reference_stocks = set(stocks) if missing is None else {code for code, _ in missing["reference"]}
+    # Run the small sample first. A response for a previous date cannot
+    # establish availability for today's gap, especially during catch-up.
+    sample = (_sample(reference_stocks) if len(reference_stocks) >= 100 else
+              _sample(hfq_stocks) if len(hfq_stocks) >= 100 else set())
+    postponed = {"hfq": set(), "reference": set()}
+
+    def collect(batch, pool):
+        jobs = {}
+        for code in batch:
+            hfq = code in hfq_stocks and code not in postponed["hfq"]
+            klc = code in reference_stocks and code not in postponed["reference"]
+            if hfq or klc:
+                jobs[pool.submit(_fetch, code, start, end, hfq=hfq, reference=klc)] = code
+        for future in as_completed(jobs):
             stock = jobs[future]
-            try:
-                stock_factors, stock_reference, status = future.result()
-                factors.extend(stock_factors)
-                reference.extend(stock_reference)
-            except Exception as exc:
-                status = {"stock": stock, "factor_rows": 0, "reference_rows": 0,
-                          "factor_document_sha256": "", "status": "provider_error", "error": str(exc)[:300]}
+            stock_factors, stock_reference, status = future.result()
+            # KLC may contain zero-volume rows for non-trading days in a
+            # catch-up window. Only flag malformed *requested* trading pairs.
+            if missing is not None and any((stock, d) in missing["reference"] for d in status.get("invalid_dates", [])):
+                status["errors"]["reference"] = "invalid"
+                status["status"] = "provider_error"
+            factors.extend(stock_factors)
+            reference.extend(row for row in stock_reference if missing is None
+                             or (stock, row["date"]) in missing["reference"])
             statuses.append(status)
-            if count % 100 == 0 or count == len(jobs):
+            count = len(statuses)
+            if count % 100 == 0 or count == len(stocks):
                 failures = sum(row["status"] != "ok" for row in statuses)
-                print(f"TAIL_HFQ_CHECKPOINT {count}/{len(jobs)} provider_errors={failures}", flush=True)
-                if count == 100 and failures == 100:
-                    raise RuntimeError("首个百股批次全部失败，停止尾段复权下载。")
+                print(f"TAIL_HFQ_CHECKPOINT {count}/{len(stocks)} provider_errors={failures}", flush=True)
+
+    with ThreadPoolExecutor(max_workers=threads) as pool:
+        if sample:
+            collect(sample, pool)
+            # A provider-wide network outage should not enqueue thousands of
+            # timeouts or prevent the healthy sibling from being persisted.
+            for field, wanted in (("hfq", hfq_stocks), ("reference", reference_stocks)):
+                failed = {r["stock"] for r in statuses if r.get("errors", {}).get(field) == "error"}
+                if len(failed) >= 8 and failed == sample & wanted:
+                    postponed[field] = wanted - sample
+            if probe and len(reference_stocks) >= 100:
+                latest = max(day for _, day in missing["reference"]) if missing is not None else end
+                if not any(row["date"] == latest for row in reference):
+                    postponed["reference"] = reference_stocks - sample
+        collect([code for code in stocks if code not in sample], pool)
     factor_frame = pd.DataFrame(factors)
     adjusted_rows = []
     if not factor_frame.empty:
         grouped = {stock: part.sort_values("effective_date") for stock, part in factor_frame.groupby("stock")}
         for row in bars.itertuples(index=False):
+            if missing is not None and (row.stock, row.date) not in missing["hfq"]:
+                continue
             stock_factors = grouped.get(row.stock)
             if stock_factors is None:
                 continue
@@ -303,9 +392,19 @@ def update_tail(start: str, end: str, output_dir: Path, *, threads: int = 6) -> 
     hfq, hfq_added = _append(hfq_path, adjusted)
     reference, reference_added = _append(reference_path, reference_frame)
     errors = [row for row in statuses if row["status"] != "ok"]
+    pending = {}
+    if missing is not None:
+        for name, frame in (("reference", reference_frame), ("hfq", adjusted)):
+            got = set() if frame.empty else set(zip(frame["stock"], frame["date"]))
+            pending[name] = sorted(missing[name] - got)
     result = {
-        "schema": "khquant_tail_adjustment_v1", "status": "partial" if errors else "completed",
-        "start": start, "end": end, "stocks": len(stocks), "raw_traded_rows": len(bars),
+        "schema": "khquant_tail_adjustment_v1",
+        "status": "partial" if errors or pending.get("reference") else "completed",
+        "unresolved": pending,
+        "start": start, "end": end, "stocks": len(statuses), "raw_traded_rows": len(bars),
+        "reference_probes": len(sample & reference_stocks), "reference_postponed": len(postponed["reference"]),
+        "hfq_postponed": len(postponed["hfq"]), "hfq_requested": len(hfq_stocks - postponed["hfq"]),
+        "reference_requested": len(reference_stocks - postponed["reference"]),
         "raw_db_path": str(raw_warehouse),
         "hfq_rows": len(hfq), "hfq_added": hfq_added, "reference_rows": len(reference), "reference_added": reference_added,
         "provider_errors": errors, "created_at": _timestamp(),

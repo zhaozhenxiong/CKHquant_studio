@@ -9,6 +9,7 @@ import json
 import re
 import shutil
 import subprocess
+from dataclasses import fields, replace
 from datetime import datetime
 from pathlib import Path
 import sys
@@ -26,10 +27,10 @@ from my_strategy.agents.data_agent import DataAgent  # noqa: E402
 from my_strategy.agents.factor_agent import FactorAgent  # noqa: E402
 from my_strategy.agents.multi_agent_engine import MultiAgentEngine  # noqa: E402
 from my_strategy.agents.qbot_bridge_agent import QbotBridgeAgent  # noqa: E402
-from my_strategy.core.paths import AI_AGENT_SCREEN_ROOT as DEFAULT_AI_AGENT_SCREEN_ROOT  # noqa: E402
+from my_strategy.core.paths import AI_AGENT_SCREEN_ROOT as DEFAULT_AI_AGENT_SCREEN_ROOT, artifact_run_dir  # noqa: E402
 from my_strategy.core.run_context import create_run_context  # noqa: E402
 from my_strategy.data_manager.external_market import enrich_with_external_sentiment  # noqa: E402
-from my_strategy.execution import BrokerSimulator, CostModel, Order  # noqa: E402
+from my_strategy.execution import BrokerSimulator, CostModel, LedgerEntry, Order  # noqa: E402
 from my_strategy.fusion_registry import apply_best_fusion_policy  # noqa: E402
 from my_strategy.model_selector import best_model_name, refresh_best_models  # noqa: E402
 from my_strategy.model_runtime import enrich_configured_model_predictions  # noqa: E402
@@ -261,7 +262,28 @@ def plot_multi_agent_chart(stock: str, stock_name: str, daily: pd.DataFrame, tra
         print(f"图表生成跳过: {exc}")
 
 
+def _execute_at_open(
+    broker: BrokerSimulator, pending: Order, row: dict[str, Any], opening: float, lot_size: int,
+) -> LedgerEntry | None:
+    """Attempt yesterday's order once, using only information available at the open."""
+    if not np.isfinite(opening) or opening <= 0 or _as_float(row.get("is_suspended"), 0) == 1:
+        return None
+    if pending.side == "BUY" and opening >= _as_float(row.get("limit_up")):
+        return None
+    if pending.side == "SELL" and opening <= _as_float(row.get("limit_down")):
+        return None
+    price = broker.cost_model.execution_price(pending.side, opening)
+    shares = pending.shares
+    if pending.side == "BUY":
+        cost = broker.cost_model
+        budget = min(broker.cash - cost.min_commission, broker.cash / (1 + cost.commission))
+        shares = min(shares, int(max(0., budget) / (price * lot_size)) * lot_size)
+    order = replace(pending, date=str(row["date"]), price=price, shares=shares)
+    return broker.submit(order, mark_price=opening)
+
+
 def simulate_trades(df: pd.DataFrame, decisions: pd.DataFrame, config: dict[str, Any]) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Freeze each close's order for the next session and return daily marks and actual fills."""
     bt = config.get("backtest", {})
     initial_cash = float(bt.get("initial_cash", 100000))
     commission = float(bt.get("commission", 0.0003))
@@ -279,10 +301,14 @@ def simulate_trades(df: pd.DataFrame, decisions: pd.DataFrame, config: dict[str,
     decision_cols += [col for col in SENTIMENT_OUTPUT_COLUMNS if col in decisions.columns]
     decision_cols += [col for col in FUSION_OUTPUT_COLUMNS if col in decisions.columns]
     decision_cols += [col for col in RL_OUTPUT_COLUMNS if col in decisions.columns]
+    dates = pd.to_datetime(df["date"]).dt.normalize()
+    if dates.isna().any() or not dates.is_monotonic_increasing or dates.duplicated().any():
+        raise ValueError("Trading dates must be valid, unique and strictly increasing")
     merged = df.merge(
         decisions[decision_cols],
         on="date",
-        how="inner",
+        how="left",
+        validate="one_to_one",
         suffixes=("", "_decision"),
     )
     numeric_cols = {
@@ -311,27 +337,27 @@ def simulate_trades(df: pd.DataFrame, decisions: pd.DataFrame, config: dict[str,
         run_id=run_id,
     )
 
+    pending: Order | None = None
+    filled_signals = []
     for row in merged.to_dict("records"):
+        date = row["date"]
+        # An absent raw open cannot be replaced by an adjusted open or today's close.
+        open_price = _as_float(row.get("trade_open", row.get("open")))
+        if pending is not None:
+            entry = _execute_at_open(broker, pending, row, open_price, lot_size)
+            if entry is not None:
+                filled_signals.append(pending.date)
+                if entry.position_before == 0:
+                    entry_price = entry.holding_cost_after
+                last_trade_date = date
+            pending = None
         signal_close = _as_float(row.get("close"))
-        trade_close = _as_float(row.get("trade_close"))
-        close = trade_close if trade_close > 0 else signal_close
-        signal_open = _as_float(row.get("open"))
-        signal_high = _as_float(row.get("high"))
-        signal_low = _as_float(row.get("low"))
-        trade_open = _as_float(row.get("trade_open"))
-        trade_high = _as_float(row.get("trade_high"))
-        trade_low = _as_float(row.get("trade_low"))
-        open_price = trade_open if trade_open > 0 else signal_open if np.isfinite(signal_open) else close
-        high_price = trade_high if trade_high > 0 else signal_high if np.isfinite(signal_high) else max(open_price, close)
-        low_price = trade_low if trade_low > 0 else signal_low if np.isfinite(signal_low) else min(open_price, close)
-        high_price = max(high_price, open_price, close)
-        low_price = min(low_price, open_price, close)
+        close = _as_float(row.get("trade_close", signal_close))
+        high_price = _as_float(row.get("trade_high", row.get("high")))
+        low_price = _as_float(row.get("trade_low", row.get("low")))
         if not np.isfinite(close) or close <= 0:
-            continue
-        date = row.get("date")
+            raise ValueError(f"{symbol} has no valid closing mark on {date}")
         shares = broker.shares(symbol)
-        avg_cost = broker.avg_cost.get(symbol, np.nan)
-        cash = broker.cash
         equity_before = broker.equity({symbol: close})
         current_weight = shares * close / equity_before if equity_before else 0.0
         target_weight = _as_float(row.get("target_weight"))
@@ -340,7 +366,7 @@ def simulate_trades(df: pd.DataFrame, decisions: pd.DataFrame, config: dict[str,
         risk_action = str(row.get("risk_action", ""))
         reason_json = str(row.get("reason_json", ""))
 
-        if final_action in ["sell"]:
+        if final_action == "sell" or risk_action == "force_sell":
             target_weight = 0.0
         elif final_action == "reduce":
             target_weight = min(target_weight, reduce_weight)
@@ -353,7 +379,8 @@ def simulate_trades(df: pd.DataFrame, decisions: pd.DataFrame, config: dict[str,
             is_force_exit
             or last_trade_date is None
             or days_since_trade is None
-            or days_since_trade >= rebalance_interval_days
+            # This decision can fill no earlier than the following session.
+            or days_since_trade + 1 >= rebalance_interval_days
         )
         if abs(target_weight - current_weight) < min_weight_change and not is_force_exit:
             target_weight = current_weight
@@ -368,50 +395,22 @@ def simulate_trades(df: pd.DataFrame, decisions: pd.DataFrame, config: dict[str,
             trade_price = broker.cost_model.execution_price("BUY", close)
             buy_shares = int(diff_value / (trade_price * lot_size)) * lot_size
             if buy_shares > 0:
-                entry = broker.submit(
-                    Order(
-                        date=str(date),
-                        symbol=symbol,
-                        side="BUY",
-                        shares=buy_shares,
-                        price=trade_price,
-                        reason=reason_json,
-                        target_weight=target_weight,
-                    ),
-                    mark_price=close,
-                    equity_before=equity_before,
-                    current_weight=current_weight,
+                pending = Order(
+                    date=str(date), symbol=symbol, side="BUY", shares=buy_shares,
+                    price=trade_price, reason=reason_json, target_weight=target_weight,
                 )
-                if entry is not None:
-                    if entry_price is None:
-                        entry_price = entry.holding_cost_after or trade_price
-                    last_trade_date = date
 
         elif diff_value <= -close * lot_size and broker.shares(symbol) > 0:
             shares = broker.shares(symbol)
             trade_price = broker.cost_model.execution_price("SELL", close)
             sell_shares = min(int(abs(diff_value) / (trade_price * lot_size)) * lot_size, shares)
-            if final_action == "sell":
+            if is_force_exit:
                 sell_shares = shares
             if sell_shares > 0:
-                entry = broker.submit(
-                    Order(
-                        date=str(date),
-                        symbol=symbol,
-                        side="SELL",
-                        shares=sell_shares,
-                        price=trade_price,
-                        reason=reason_json,
-                        target_weight=target_weight,
-                    ),
-                    mark_price=close,
-                    equity_before=equity_before,
-                    current_weight=current_weight,
+                pending = Order(
+                    date=str(date), symbol=symbol, side="SELL", shares=sell_shares,
+                    price=trade_price, reason=reason_json, target_weight=target_weight,
                 )
-                if entry is not None:
-                    if entry.position_after == 0:
-                        entry_price = None
-                    last_trade_date = date
 
         shares = broker.shares(symbol)
         cash = broker.cash
@@ -475,6 +474,10 @@ def simulate_trades(df: pd.DataFrame, decisions: pd.DataFrame, config: dict[str,
 
     daily = pd.DataFrame(daily_rows)
     trade_df = broker.ledger.to_frame()
+    if trade_df.empty:
+        trade_df = trade_df.reindex(columns=[field.name for field in fields(LedgerEntry)])
+    trade_df["side"] = trade_df["action"].replace({"REDUCE": "SELL"})
+    trade_df["signal_date"] = filled_signals
     return daily, trade_df
 
 
@@ -550,6 +553,10 @@ def save_outputs(stock: str, decisions: pd.DataFrame, daily: pd.DataFrame, trade
         "stock": stock,
         "stock_name": stock_name,
         "run_context": run_context,
+        "execution": {
+            "signal": "session_close", "execution": "next_session_open", "order_validity": "one_open",
+            "backtest": config.get("backtest", {}),
+        },
         "data_center": {
             "daily_source": "raw_sqlite" if storage.settings.read_db_first else "file_cache",
             "raw_db": str(storage.settings.raw_db),
@@ -660,6 +667,9 @@ def save_outputs(stock: str, decisions: pd.DataFrame, daily: pd.DataFrame, trade
         },
     }
     publication = config.get("publication", {}) or {}
+    write_sql = not config.get("outputs", {}).get("no_sql", False)
+    if publication.get("enabled", False) and not write_sql:
+        raise ValueError("--no-sql is incompatible with publishing a signal snapshot")
     if publication.get("enabled", False):
         snapshot = publish_latest_signal(
             stock=stock,
@@ -677,39 +687,32 @@ def save_outputs(stock: str, decisions: pd.DataFrame, daily: pd.DataFrame, trade
         )
         report["signal_snapshot"] = snapshot
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    try:
-        storage.save_stock_backtest(
-            run_id=run_id,
-            stock=stock,
-            decisions=decisions,
-            daily=daily,
-            trades=trades,
-            report=report,
-            source_root=output_root,
-        )
-    except Exception as exc:
-        raise RuntimeError(f"processed DB write failed for run_id={run_id}, stock={stock}: {exc}") from exc
-
     qbot_source = decisions.copy()
     qbot_source["stock"] = stock
     QbotBridgeAgent().export_to_qbot_format(qbot_source, qbot_path)
-    artifact_key = f"{run_id or 'adhoc'}:{stock}"
-    artifact_meta = {"run_id": run_id, "stock": stock, "output_root": str(output_root)}
-    try:
-        storage.put_dataframe_csv_artifact("processed_signals", f"{artifact_key}:signals", decisions, metadata=artifact_meta)
-        storage.put_dataframe_csv_artifact("processed_daily", f"{artifact_key}:daily", daily, metadata=artifact_meta)
-        storage.put_dataframe_csv_artifact("processed_trades", f"{artifact_key}:trades", trades, metadata=artifact_meta)
-        storage.put_json_artifact("processed_report", f"{artifact_key}:report", report, metadata=artifact_meta)
-        # Equity snapshots are local-only output of an explicit single-stock
-        # backtest; never persist them through a SQLite artifact store.
-        for label, path in [("qbot", qbot_path)]:
-            if path.exists():
-                storage.put_file_artifact("processed_file", path.suffix.lower().lstrip(".") or "bin", f"{artifact_key}:{label}", path, metadata=artifact_meta)
-    except Exception as exc:
-        print(f"processed artifact write failed: {exc}")
+    if write_sql:
+        try:
+            storage.save_stock_backtest(
+                run_id=run_id, stock=stock, decisions=decisions, daily=daily,
+                trades=trades, report=report, source_root=output_root,
+            )
+        except Exception as exc:
+            raise RuntimeError(f"processed DB write failed for run_id={run_id}, stock={stock}: {exc}") from exc
+        artifact_key = f"{run_id or 'adhoc'}:{stock}"
+        artifact_meta = {"run_id": run_id, "stock": stock, "output_root": str(output_root)}
+        try:
+            storage.put_dataframe_csv_artifact("processed_signals", f"{artifact_key}:signals", decisions, metadata=artifact_meta)
+            storage.put_dataframe_csv_artifact("processed_daily", f"{artifact_key}:daily", daily, metadata=artifact_meta)
+            storage.put_dataframe_csv_artifact("processed_trades", f"{artifact_key}:trades", trades, metadata=artifact_meta)
+            storage.put_json_artifact("processed_report", f"{artifact_key}:report", report, metadata=artifact_meta)
+            # Equity snapshots remain local-only.
+            if qbot_path.exists():
+                storage.put_file_artifact("processed_file", "csv", f"{artifact_key}:qbot", qbot_path, metadata=artifact_meta)
+        except Exception as exc:
+            print(f"processed artifact write failed: {exc}")
     artifact_paths: dict[str, Path] = {}
     if run_id:
-        artifact_root = PROJECT_ROOT / "my_strategy" / "artifacts" / "runs" / run_id
+        artifact_root = artifact_run_dir(run_id)
         artifact_dirs = {
             "signals": artifact_root / "signals",
             "backtests": artifact_root / "backtests" / tag,
@@ -1164,8 +1167,13 @@ def main():
     parser.add_argument("--maintenance-keep-models-per-kind", type=int, default=2)
     parser.add_argument("--maintenance-keep-top-models-per-kind", type=int, default=3)
     args = parser.parse_args()
+    from my_strategy.cli import require_legacy_command
+
+    require_legacy_command()
 
     config = load_config(Path(args.config))
+    if args.no_sql:
+        config.setdefault("outputs", {})["no_sql"] = True
     if args.disable_external_sentiment:
         config.setdefault("external_sentiment", {})["enabled"] = False
     if args.publish_signal_snapshot:

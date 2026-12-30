@@ -233,13 +233,18 @@ def status(*, root: Path | None = None) -> dict:
         return {**base, "status": "blocked", "reason": str(error)}
 
 
-def _rag_for_day(locked: dict, day: str, dates: dict, now: datetime) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
-    source = rag_shadow.root_path()
+def _rag_for_day(locked: dict, day: str, dates: dict, now: datetime,
+                 source: Path | None = None) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
+    source = source or rag_shadow.root_path()
     rag_id = locked["rag_candidate_id"]
     candidate = rag_shadow._record(source, rag_id)
     if sorted(candidate["identity"]["scope"]) != locked["scope"]:
         raise ValueError("RAG 与融合模型锁定股票池不同。")
+    path = rag_shadow._snapshot_path(source, rag_id, "shadow", day)
+    digest = _sha(path)
     snap = rag_shadow._snapshot(source, rag_id, "shadow", day)
+    if digest != _sha(path):
+        raise ValueError("核验过程中影子快照发生变化。")
     meta = snap["metadata"]
     observed = _timestamp(snap["published_at"])
     if (meta["data_date"] != day or meta["index_date"] != day or meta["index_revision"] != dates["index_revision"]
@@ -253,6 +258,7 @@ def _rag_for_day(locked: dict, day: str, dates: dict, now: datetime) -> tuple[pd
     forecasts = pd.read_parquet(predictions).rename(columns={"q50": "rag_score"})
     fields = ["stock", "date", "rag_score", "absolute_q50", "rag_available"]
     return quotes, forecasts[fields], {"source_run_id": meta["run_id"], "snapshot_sha256": snap["sha256"],
+                                      "file_sha256": digest, "bundle_sha256": meta.get("source", {}).get("bundle_sha256"),
                                       "benchmark_close": meta["benchmark_close"], "observed_at": observed.isoformat()}
 
 
@@ -404,7 +410,8 @@ def _approved_fallback(root: Path, locked: dict) -> bool:
     return approved["lock_sha256"] == locked["sha256"]
 
 
-def capture(day: str, *, root: Path | None = None, update: dict | None = None) -> dict:
+def capture(day: str, *, root: Path | None = None, update: dict | None = None,
+            shadow_root: Path | None = None) -> dict:
     """Capture actual closed-day data and immutable two-arm next-open plans."""
     from .rag_expert_fusion import MIN_RAG_COVERAGE, PORTFOLIO, build_scores
 
@@ -432,7 +439,8 @@ def capture(day: str, *, root: Path | None = None, update: dict | None = None) -
             try:
                 if dates["index_date"] != day or not SHA256.fullmatch(dates["index_revision"] or ""):
                     raise ValueError("RAG 索引缺少当日的已验证数据。")
-                raw, rag, rag_proof = _rag_for_day(locked, day, dates, now)
+                raw, rag, rag_proof = (_rag_for_day(locked, day, dates, now, shadow_root) if shadow_root
+                                       else _rag_for_day(locked, day, dates, now))
                 expert, expert_proof = _expert_for_day(locked, day, raw, rag_proof["benchmark_close"])
                 today = {"market": raw, "expert": expert, "rag": rag}
                 data, expert_history, rag_history = _history(root, journal, today, day, rag_proof["benchmark_close"])
@@ -443,7 +451,7 @@ def capture(day: str, *, root: Path | None = None, update: dict | None = None) -
                 if int(scorable.sum()) < PORTFOLIO.top_n or int(paired.sum()) / int(scorable.sum()) < MIN_RAG_COVERAGE:
                     raise ValueError("当日共同有效评分覆盖不足。")
             except (OSError, ValueError, KeyError, rag_shadow.ShadowIntegrityError) as error:
-                if not _approved_fallback(root, locked):
+                if shadow_root or not _approved_fallback(root, locked):
                     raise
                 trade, statuses, expert, expert_proof = _fresh_expert(locked, day)
                 raw = _fallback_market(trade, statuses, locked["scope"], day)
@@ -617,12 +625,13 @@ def accept(*, root: Path | None = None, action_evidence: Path | None = None) -> 
         return result
 
 
-def notify_update(result: dict) -> None:
+def notify_update(result: dict) -> dict | None:
     """Append an actual observation after the independent RAG shadow snapshot exists."""
     if (root_path() / "forward-lock.json").is_file():
         outcome = capture(result["target_date"], update=result)
         if outcome["status"] == "abstain":
             rag_shadow.LOG.warning("融合前瞻弃权。%s", outcome["reason"])
+            return {"status": "skipped", "message": "融合前瞻弃权。" + outcome["reason"]}
 
 
 def signal(day: str | None = None, *, root: Path | None = None) -> dict:

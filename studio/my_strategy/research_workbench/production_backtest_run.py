@@ -16,12 +16,15 @@ from my_strategy.core.paths import artifact_run_dir
 from my_strategy.core.run_context import create_run_context, stable_hash
 from my_strategy.latent_quant.domestic_runner import BASELINE_ID, FrozenInputs
 from my_strategy.latent_quant.execution import StudyCostModel, Strategy, simulate
+from my_strategy.latent_quant import flexible_replay
+from my_strategy.latent_quant.flexible import Flexible
 from my_strategy.latent_quant.market_evidence import execution_evidence_identity, load_market_evidence
 from my_strategy.latent_quant.runner import _verify_ledger
 
 from . import d10_replay_tail, expert_full_rag_confirmation as confirmation, expert_full_rag_panel as full_panel
 from . import expert_full_rag_study as full_study, expert_replay, latent_api, production_backtest
 from . import full_rag_replay_tail as full_tail, rag_expert_fusion as fusion
+from . import production_backtest_rotation as rotation_replay
 from .rag_expert_fusion_risk import _ledger, _sessions, _summary
 from .rag_shadow_jobs import _engineering_inputs
 from .runner import _write_table, write_json
@@ -30,7 +33,8 @@ from .runner import _write_table, write_json
 REPORT = "reports/production_rag_replay.json"
 URL = "/api/expert/backtest-runs"
 _REQUIRED = {"model_id", "start", "end", "cost"}
-_OPTIONAL = {"symbols", "initial_cash", "commission_bps", "slippage_bps", "package_id", "selection", "lifecycle_revision"}
+_OPTIONAL = {"symbols", "initial_cash", "commission_bps", "slippage_bps", "package_id", "selection", "lifecycle_revision",
+             "rebalance"}
 _SCORES = [*fusion.KEYS, "base_score", "rag_rank", "absolute_q50"]
 _MARKET_FILES = {"panel.parquet", "market_status.parquet", "roster.parquet", "benchmark.parquet"}
 _CODE = re.compile(r"[0-9]{6}\.(SH|SZ|BJ)")
@@ -158,8 +162,18 @@ def _recent_results(model_id: str) -> list[dict]:
     return matches
 
 
-def configuration(model_id: str) -> dict:
+def configuration(model_id: str, package_id: str | None = None) -> dict:
     archive = production_backtest._pinned(model_id, None)
+    config = archive_configuration(archive)
+    if config["runnable"]:
+        config["rebalance"] = rotation_replay.configuration(model_id, config["portfolio"],
+            bool(_historical(archive) and _historical_model(archive, "candidate").get("rotation")), package_id)
+        config["latest_results"] = _recent_results(model_id)
+    return config
+
+
+def archive_configuration(archive: production_backtest.Archive) -> dict:
+    """Build validated replay coverage from an already verified archive without scanning unrelated jobs."""
     if _historical(archive):
         days = _calendar(archive)[0][1]
         coverage = full_tail.coverage(archive)
@@ -173,8 +187,7 @@ def configuration(model_id: str) -> dict:
                 "folds": [{"id": confirmation.FOLD, "start": dates[0], "end": end, "sessions": len(dates)}],
                 "defaults": {**_defaults(archive), "end": end},
                 "portfolio": _historical_portfolio(_historical_model(archive, "candidate")),
-                "dates": dates, "coverage": {**coverage, "provenance": provenance},
-                "latest_results": _recent_results(model_id)}
+                "dates": dates, "coverage": {**coverage, "provenance": provenance}}
     if archive.full:
         return {**archive.metadata, "runnable": False, "symbols": [],
                 "reason": "当前全量版本提供已封存的账本回放。"}
@@ -185,8 +198,7 @@ def configuration(model_id: str) -> dict:
     disclosure = {**coverage, "provenance": [_archive_block(archived), *coverage["provenance"]]}
     return {**archive.metadata, "runnable": True, "symbols": archive.report["scope"],
             "end": end, "sessions": len(dates), "defaults": {**_defaults(archive), "end": end},
-            "coverage": disclosure, "portfolio": archive.report["spec"]["portfolio"], "dates": dates,
-            "latest_results": _recent_results(model_id)}
+            "coverage": disclosure, "portfolio": archive.report["spec"]["portfolio"], "dates": dates}
 
 
 def _date(value) -> str:
@@ -221,7 +233,7 @@ def _select_folds(archive: production_backtest.Archive, start: str, end: str) ->
     return windows
 
 
-def _inputs(body: dict) -> tuple[production_backtest.Archive, dict]:
+def _inputs(body: dict, *, pinned: bool = False) -> tuple[production_backtest.Archive, dict]:
     if not _REQUIRED <= set(body) <= _REQUIRED | _OPTIONAL or not isinstance(body["model_id"], str):
         raise RouteError(400, "invalid_rag_backtest_settings", "请指定回测模型、开始日期、结束日期和成本档位。")
     archive = production_backtest._pinned(body["model_id"], None)
@@ -255,6 +267,14 @@ def _inputs(body: dict) -> tuple[production_backtest.Archive, dict]:
                 "initial_cash": float(capital), "commission_bps": commission, "slippage_bps": slippage,
                 "symbols": sorted(set(symbols))}
     settings.update(package_settings(body))
+    if "rebalance" in body:
+        model = _historical_model(archive, "candidate") if historical else {}
+        portfolio = _historical_portfolio(model) if historical else archive.report["spec"]["portfolio"]
+        settings["rebalance"] = rotation_replay.parse(body["rebalance"], settings["model_id"], portfolio,
+                                                      bool(model.get("rotation")), pinned=pinned,
+                                                      package_id=settings.get("package_id"))
+        if settings["rebalance"]["stress"] and slippage * max(multipliers.values()) >= 10_000:
+            raise RouteError(400, "invalid_backtest_cost", "对照成本档位的滑点须小于成交参考价。")
     return archive, settings
 
 
@@ -357,6 +377,8 @@ def validate_package(package_id: str, model_id: str) -> None:
 def prepare(body: dict) -> dict:
     archive, settings = _inputs(body)
     source = _identity(archive)
+    if "rebalance" in settings:
+        source.update(rebalance_sha256=stable_hash(settings), rotation_engine=rotation_replay.implementation())
     if package_id := settings.get("package_id"):
         validate_package(package_id, settings["model_id"])
         source["strategy_package"] = _package_source(package_id, settings["model_id"])
@@ -476,26 +498,37 @@ def _historical_scores(frame: pd.DataFrame, tables: dict, arm: str, model: dict)
 
 def _simulate_fold(data, frame: pd.DataFrame, scores: pd.Series, days: pd.DatetimeIndex, *,
                    context, settings: dict, spec: dict, exposure: pd.Series | None, evidence, symbols: list[str],
-                   rotation: dict) -> dict:
+                   rotation: dict, mode: str = "", cache=None) -> dict:
     roster = data.roster
-    if symbols:
+    if symbols and not mode:
         frame = frame.loc[frame["stock"].isin(symbols)]
         roster = roster.loc[symbols]
     costs = StudyCostModel(**spec["cost_model"])
     costs = replace(costs, commission=settings["commission_bps"] / 10_000, slippage=settings["slippage_bps"] / 10_000)
-    return simulate(frame, scores, days, data.benchmark_returns, run_id=context.run_id,
-                    strategy=Strategy(**spec["portfolio"]), initial_cash=settings["initial_cash"],
-                    cost_multiplier=spec["costs"][settings["cost"]], base_cost_model=costs,
-                    market_status=data.market_status, roster=roster, target_exposure=exposure, market_evidence=evidence,
-                    **rotation)
+    spec_inputs = dict(run_id=context.run_id, initial_cash=settings["initial_cash"], market_status=data.market_status,
+                       cost_multiplier=spec["costs"][settings["cost"]], base_cost_model=costs,
+                       roster=roster, target_exposure=exposure, market_evidence=evidence)
+    strategy = Strategy(**spec["portfolio"])
+    if mode:
+        if rotation:
+            raise ValueError("多批轮动策略不支持改写调仓方式。")
+        config = settings["rebalance"]
+        return flexible_replay.simulate(frame, scores, days, data.benchmark_returns, **spec_inputs,
+                    strategy=replace(strategy, rebalance_days=config["period"]), market_cache=cache,
+                    flexible=None if mode == "fixed" else Flexible(**config["policy"]), capture_selection=True,
+                    allowed=frozenset(symbols) if symbols else None, periodic=mode != "flexible")
+    return simulate(frame, scores, days, data.benchmark_returns, **spec_inputs, strategy=strategy, **rotation)
 
 
 def run(run_id: str, settings: dict, source: dict) -> Path:
     from . import market_decisions
     from .expert_full_rag_round import rotation_options
 
-    archive, options = _inputs(settings)
+    archive, options = _inputs(settings, pinned=True)
     identity = _identity(archive)
+    config = settings.get("rebalance")
+    if config:
+        identity.update(rebalance_sha256=stable_hash(settings), rotation_engine=rotation_replay.implementation())
     if package_id := settings.get("package_id"):
         identity["strategy_package"] = _package_source(package_id, settings["model_id"])
     historical = _historical(archive)
@@ -547,10 +580,22 @@ def run(run_id: str, settings: dict, source: dict) -> Path:
     arms = {"candidate": policy, "baseline": "A"}
     if settings["symbols"]:
         arms["watchlist"] = policy
+        if config:
+            arms["baseline"] = arms.pop("baseline")
     labels = {"candidate": archive.metadata["label"], "watchlist": "RAG 关注股账户", **production_backtest._LABELS}
     labels["baseline"] = archive.metadata.get("baseline_label", labels["baseline"])
+    variants = rotation_replay.variants(config, settings["cost"]) if config else {}
+    if config and settings["symbols"]:
+        variants["watchlist"] = variants["candidate"]
+    analysis_files, diagnostics = [], {name: [] for name in variants}
+    for name, (mode, tier) in variants.items():
+        label = rotation_replay.LABELS[mode]
+        if name in arms:
+            labels[name] += " · " + label
+        else:
+            labels[name] = label + (" · 双倍成本" if tier == "double" else " · 常规成本")
     verified_folds, downloads, decision_files = [], [], []
-    ledgers = {arm: [] for arm in arms}
+    ledgers = {arm: [] for arm in [*arms, *variants]}
     for index, (fold, days) in enumerate(folds):
         write_json(folder / "status.json", {"status": "running", "phase": "portfolio", "run_id": run_id,
                    "message": f"正在执行 RAG 回测 {index + 1}/{len(folds)}。",
@@ -558,8 +603,10 @@ def run(run_id: str, settings: dict, source: dict) -> Path:
         frame = data.frame.loc[data.frame["date"].isin(days)]
         if not historical:
             frozen = stitched if extended else _scores(archive, fold, frame, days)
-        metrics = {}
+        metrics, cache = {}, {}
         for arm, policy_id in arms.items():
+            if arm == "baseline":
+                cache.clear()
             rotation = {}
             if historical:
                 model = _historical_model(archive, arm)
@@ -577,11 +624,32 @@ def run(run_id: str, settings: dict, source: dict) -> Path:
                     frozen["date"].map(policy_audit["decision"]).eq("rag") & frozen["rag_rank"].notna(),
                     fusion.POLICIES[policy_id].rag_weight * 100, 0)
                 spec = archive.report["spec"]
-            outcome = _simulate_fold(data, frame, scores, days, context=context, settings=settings,
-                                     spec=spec, exposure=exposure, evidence=evidence, rotation=rotation,
-                                     symbols=settings["symbols"] if arm == "watchlist" else [])
+            symbols = settings["symbols"] if arm == "watchlist" else []
+            if arm in variants:
+                for name, (mode, tier) in variants.items():
+                    if (arm == "watchlist") != (name == "watchlist"):
+                        continue
+                    trial = _simulate_fold(data, frame, scores, days, context=context, settings=settings | {"cost": tier},
+                                           spec=spec, exposure=exposure, evidence=evidence, rotation=rotation,
+                                           symbols=symbols, mode=mode, cache=cache)
+                    check = _verify_ledger(trial, days, initial_cash=settings["initial_cash"])
+                    diagnostics[name].append(rotation_replay.analyze(trial, days, cache, fold))
+                    analysis_files.extend(rotation_replay.save_tables(context, URL, fold, name, labels[name],
+                                                                      trial, name == arm))
+                    if name == arm:
+                        outcome = trial
+                        rotation_replay.project(outcome, cache, days, symbols, Strategy(**spec["portfolio"]))
+                    else:
+                        checked = _ledger(trial)
+                        ledgers[name].append(checked)
+                        metrics[name] = {**_summary([checked]), "verification": check}
+                    del trial
+            else:
+                outcome = _simulate_fold(data, frame, scores, days, context=context, settings=settings,
+                                         spec=spec, exposure=exposure, evidence=evidence, rotation=rotation,
+                                         symbols=symbols)
             proof = _verify_ledger(outcome, days, initial_cash=settings["initial_cash"])
-            account_scores = explained.loc[explained["stock"].isin(settings["symbols"])] if arm == "watchlist" else explained
+            account_scores = explained.loc[explained["stock"].isin(symbols)].copy() if symbols else explained
             decision_files.extend(market_decisions.write(folder, fold, arm, outcome, account_scores))
             checked = _ledger(outcome)
             metrics[arm] = {**_summary([checked]), "verification": proof}
@@ -593,6 +661,7 @@ def run(run_id: str, settings: dict, source: dict) -> Path:
                 downloads.append({"label": f"{labels[arm]} {fold} {label}", "fold": fold, "arm": arm,
                                   "table": table, "url": f"{URL}/{run_id}/download?{params}",
                                   "sha256": expert_replay._sha(path)})
+            del outcome, account_scores, explained
         verified_folds.append({"id": fold, "start": _date_text(days[0]), "end": _date_text(days[-1]),
                                "sessions": len(days), "metrics": metrics})
 
@@ -602,7 +671,7 @@ def run(run_id: str, settings: dict, source: dict) -> Path:
            baseline["benchmark_return"], rtol=0, atol=1e-12) for table in tables.values()):
         raise ValueError("实际成交账本的交易日或沪深 300 基准不一致。")
     lines, summaries = [], {}
-    returns = {arm: table["net_return"] for arm, table in tables.items()} | {"benchmark": baseline["benchmark_return"]}
+    returns = {arm: tables[arm]["net_return"] for arm in arms} | {"benchmark": baseline["benchmark_return"]}
     for name, values in returns.items():
         series, amounts = production_backtest._series(name, labels[name], values)
         lines.append(series)
@@ -610,6 +679,11 @@ def run(run_id: str, settings: dict, source: dict) -> Path:
     defaults = _defaults(archive) | {"cost": settings["cost"]}
     if all(settings[field] == value for field, value in defaults.items()):
         for arm in ("candidate", "baseline"):
+            if arm == "candidate" and config:
+                period = (_historical_portfolio(_historical_model(archive, arm)) if historical
+                          else archive.report["spec"]["portfolio"])["rebalance_days"]
+                if config["applied"] != "fixed" or config["period"] != period:
+                    continue
             expected = archive.expected_metrics(arm, settings["cost"])
             if any(not np.isclose(summaries[arm][key], expected[key], rtol=0, atol=1e-10)
                    for key in ("net_return", "max_drawdown")):
@@ -622,6 +696,14 @@ def run(run_id: str, settings: dict, source: dict) -> Path:
               "report_url": f"{URL}/{run_id}/report.json", "model_report_url": archive.metadata["report_url"]}
     report["market_decisions"] = {"schema": market_decisions.SCHEMA,
         "implementation_sha256": expert_replay._sha(Path(market_decisions.__file__)), "files": decision_files}
+    if config:
+        results = {}
+        for name, (mode, tier) in variants.items():
+            results[name] = dict(label=labels[name], mode=mode, cost=tier,
+                                 **rotation_replay.summary(diagnostics[name], ledgers[name]))
+            if name not in arms and tier == settings["cost"]:
+                lines.append(production_backtest._series(mode, labels[name], tables[name].net_return)[0])
+        report["rotation_analysis"] = {"accounts": results, "downloads": analysis_files}
     if settings.get("package_id"):
         report["package_id"] = settings["package_id"]
         report["settings_sha256"] = stable_hash(settings)
@@ -645,6 +727,9 @@ def result(run_id: str) -> tuple[Path, dict]:
     report = latent_api._read(path)
     if report.get("kind") != "configured_rag" or report.get("run_id") != run_id:
         raise ValueError("回测报告与运行编号不一致。")
+    if "rebalance" in report.get("settings", {}) or "rotation_analysis" in report:
+        if report.get("source", {}).get("rebalance_sha256") != stable_hash(report["settings"]):
+            raise ValueError("调仓参数与封存摘要不一致。")
     if package_id := report.get("settings", {}).get("package_id"):
         if "settings_sha256" in report and stable_hash(report["settings"]) != report["settings_sha256"]:
             raise ValueError("回测参数与封存摘要不一致。")
@@ -656,7 +741,8 @@ def result(run_id: str) -> tuple[Path, dict]:
 
 def download(run_id: str, fold: str, arm: str, table: str) -> Path:
     report_path, report = result(run_id)
-    record = next((item for item in report["downloads"] if (item["fold"], item["arm"], item["table"]) == (fold, arm, table)), None)
+    files = [*report["downloads"], *report.get("rotation_analysis", {}).get("downloads", [])]
+    record = next((item for item in files if (item["fold"], item["arm"], item["table"]) == (fold, arm, table)), None)
     if record is None:
         raise RouteError(404, "unknown_backtest_download", "没有此项回测账本。")
     return _verified(expert_replay._file(report_path.parent.parent, f"backtests/{fold}/{arm}/{table}.parquet"), record["sha256"])

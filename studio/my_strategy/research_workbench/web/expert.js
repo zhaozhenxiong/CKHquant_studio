@@ -43,8 +43,10 @@ function expertConfirmationText(round) {
   if (!round) return "";
   const release = round.release;
   const state = release?.state || release?.decision;
+  if (release?.superseded) return "本轮曾晋升，之后生产已切换版本。";
   if (state) {
-    const decision = {activated: "已晋升生产", already_active: "已是当前生产版本", not_replaced: "净收益未严格提高，保留现任",
+    const decision = {activated: "已晋升生产", already_active: "已是当前生产版本", not_replaced: "未达到晋升条件，保留现任",
+      preflight_pending:"等待生产交接预检", duplicate:"与现有策略等价，等待新方案",
       promotion_disabled: "确认结束时自动晋升未生效", incumbent_changed: "现任版本已变化，需重新确认", retired: "候选已退役",
       legacy_evidence_only: "旧版证据不能用于晋升", migration_required: "生产策略待迁移", evidence_incomplete: "独立证据不全",
       rolled_back: "已回滚的策略需要重新评估"}[state] || `待核对晋升结果 ${state}`;
@@ -65,6 +67,7 @@ function expertSearchSummary(summary) {
   if (!summary) return "";
   return [Number.isFinite(summary.trials_per_search) && `每次贝叶斯搜索 ${summary.trials_per_search} 组（启动期 ${summary.startup_trials} 组）`,
     `全轮 ${summary.total_trials} 组，去重 ${summary.unique_trials} 组`,
+    summary.pruned_duplicates > 0 && `跳过重复抽样 ${summary.pruned_duplicates} 次`,
     Number.isFinite(summary.adaptive_trials) && `累计自适应采样 ${summary.adaptive_trials} 组`,
     Number.isFinite(summary.manual_replayed) && `手动参数复验 ${summary.manual_replayed} 组，跳过 ${summary.manual_skipped} 组`]
     .filter(Boolean).join(" · ");
@@ -89,6 +92,25 @@ function expertSearchSummary(summary) {
   const visible = () => location.hash.split("?")[0] === "#expert" && !document.hidden;
   const dateText = (value) => typeof value === "string" && value ? value.replace("T", " ") : "—";
 
+  function historyReason(event) {
+    const detail = event.details || {};
+    const reason = event.reason || detail.reason;
+    if (reason === "explicit_initial_import_correction") return "更正初次导入的生产版本身份";
+    if (reason) return reason;
+    if (detail.policy_version === "round_winner_v1") return "本轮研究第一名通过交接核验";
+    if (event.action === "selected" && detail.comparison_id) {
+      return event.previous_package_id ? "同口径开发净收益超过原研究版" : "首次通过开发期选优";
+    }
+    if (event.action === "activated" && detail.comparison_id) return "独立确认通过，双倍成本净收益提高";
+    if (event.action === "rolled_back") return "恢复上一版生产策略";
+    return {legacy_research: "导入历史研究版", legacy_operational: "导入原生产策略"}[detail.evidence_level]
+      || detail.policy_version || detail.evidence_level || "未记录原因";
+  }
+
+  function versionCell(title, value) {
+    return value ? `<dl class="current-model-identity">${identityMetric(title, value)}</dl>` : "—";
+  }
+
   function modelCard(title, model, selection, note = "") {
     if (!model) return `<div class="lifecycle-model"><span class="lifecycle-label">${h(title)}</span><strong>尚未登记</strong></div>`;
     const id = model.package_id || model.model_id;
@@ -109,8 +131,9 @@ function expertSearchSummary(summary) {
     const dates = [`${model.rotation ? "原专家" : ""}拟合标签至 ${dateText(model.model_fit_end)}`,
       model.multimodal_fit_end && `多模态拟合标签至 ${dateText(model.multimodal_fit_end)}`, `评分至 ${dateText(model.score_end)}`,
       model.replay_end && model.replay_end !== model.score_end && `可回测至 ${model.replay_end}`].filter(Boolean).join(" · ");
-    return `<div class="lifecycle-model"><span class="lifecycle-label">${h(title)}</span><strong>${h(expertStrategyLabel(model.label || model.name || id))}</strong>
-      <span class="field-help">${h(stages[model.status || model.stage] || model.status || model.stage || "已登记")}</span>
+    const stage = stages[model.status || model.stage] || model.status || model.stage || "已登记";
+    return `<div class="lifecycle-model"><span class="lifecycle-label">${h(title)}${stage !== title ? `<small>${h(stage)}</small>` : ""}</span>
+      <strong>${h(expertStrategyLabel(window.AdaptivePortal?.label(model) || model.label || model.name || id))}</strong>
       ${details ? `<span class="field-help">${h(details)}</span>` : ""}
       <span class="field-help">${h(dates)}</span>
       ${model.coverage_reason ? `<span class="field-help">${h(model.coverage_reason)}</span>` : ""}
@@ -127,16 +150,19 @@ function expertSearchSummary(summary) {
     const candidate = data.latest_candidate;
     const round = data.confirmation || {};
     const confirmation = expertConfirmationText(round);
-    const promotion = expertPromotionText(policy.configured, policy.enabled, policy.disabled_reasons);
+    const direct = data.direct?.enabled ? data.direct : null;
+    const promotion = direct ? "研究最优 · " + window.RoundWinner.status(direct) : expertPromotionText(policy.configured, policy.enabled, policy.disabled_reasons);
     const queue = arr(round.manual_queue);
     const pendingTrials = queue.filter(item => item.state === "pending").length;
     const decision = data.candidate_replay?.decision;
     const researchDecision = {selected: "已选为研究最优", already_selected: "已是研究最优", not_replaced: "研究最优保留原版",
       invalid_evidence: "开发证据不全", research_changed: "研究对手已变化", comparison_pending: "等待同口径比较",
       replay_pending: "等待候选回放"}[decision?.state || decision];
-    const candidateNote = [researchDecision, decision?.reason || data.candidate_replay?.reason,
+    const candidateNote = [decision?.reason || data.candidate_replay?.reason || researchDecision,
       expertComparisonText(decision?.comparison)].filter(Boolean).join(" · ");
-    $("#expert-lifecycle-models").innerHTML = modelCard("当前生产", data.production, "production")
+    $("#expert-lifecycle-models").innerHTML = direct
+      ? modelCard(direct.state === "active" ? "研究最优" : "当前执行版本", data.production, "production", direct.reason)
+      : modelCard("当前生产", data.production, "production")
       + modelCard("研究最优", data.research_best, "research_best")
       + (candidate ? modelCard(candidate.rotation ? "重点确认候选" : "本轮确认候选", {...candidate, params: candidate.params || round.selected?.params,
           mode: candidate.mode || round.selected?.mode}, "pinned", candidateNote) : "");
@@ -153,31 +179,42 @@ function expertSearchSummary(summary) {
       source.label ? `生产来源专家 ${source.label}` : "", promotion].filter(Boolean).join(" · ");
     const optimizationNote = $("#expert-lifecycle-optimization");
     const optimizationStates = {preparing: "准备融合候选", submitted: "候选优化已提交", confirming: "融合候选确认中",
-      waiting_confirmation: "融合候选待确认", rag_blocked: "融合候选确认受阻", decided: "融合候选已完成比较"};
+      waiting_confirmation: "融合候选待确认", rag_blocked: "融合候选确认受阻", decided: "融合候选已完成比较",
+      waiting_publication:"已确认，等待发布", retrying:"等待同日重试", invalidated:"原确认失效，等待新一轮"};
     const progress = optimization.progress;
     optimizationNote.textContent = [optimization.state && (optimizationStates[optimization.state] || stages[optimization.state] || "优化状态待核验"),
       Number.isFinite(progress?.completed) && Number.isFinite(progress?.total) ? `${count(progress.completed)}／${count(progress.total)}` : "",
       optimization.message, confirmation, policy.calendar_warning, round.source_warning,
       round.queued_source_pair && "新重训来源等待下一轮，本轮候选保持冻结", expertSearchSummary(round.search_summary),
       pendingTrials > 0 && `手动参数待复验 ${pendingTrials} 组`].filter(Boolean).join(" · ");
+    const executionRound = data.production?.run_id || data.production?.manifest?.run_id;
+    const sameRound = Boolean(executionRound && round.round_id === executionRound);
+    if (direct) optimizationNote.textContent = [direct.reason, optimization.message !== direct.reason && optimization.message,
+      Number.isFinite(progress?.completed) && Number.isFinite(progress?.total) ? `${count(progress.completed)}／${count(progress.total)}` : "",
+      sameRound && expertSearchSummary(round.search_summary)]
+      .filter(Boolean).join(" · ");
     optimizationNote.hidden = !optimizationNote.textContent;
-    $("#expert-lifecycle-policy").innerHTML = metrics([
-      ["晋升政策", policy.id || policy.policy_id || policy.version],
+    $("#expert-lifecycle-policy").innerHTML = direct ? metrics([
+      ["自动进化", "本轮第一名接管"], ["状态", window.RoundWinner.status(direct)],
+      ["执行轮次", executionRound || "待核验"], ["发布后观察", "5 / 10 / 20 交易日"],
+    ]) + '<p class="field-help">通过数据、风险和持仓交接核验后直接发布。观察结果仅用于复盘，未经独立样本验证。</p>' : metrics([
+      ["晋升政策", policy.id === "quality_rank_v2" ? "质量与风险 v2" : policy.id === "comparable_net_return_v1" ? "同口径净收益 v1" : policy.id || policy.policy_id || policy.version],
       ["晋升设置", policy.configured ? "已勾选" : "已关闭"], ["实际状态", promotion],
       ["比较成本", {normal: "常规成本", double: "双倍成本"}[policy.cost] || policy.cost],
-      ["最小收益提升", policy.minimum_gain === 0 ? "严格提高即可" : policy.minimum_gain],
+      ["最小收益提升", policy.minimum_gain === 0 ? "严格提高即可" : Number.isFinite(policy.minimum_gain) ? pct(policy.minimum_gain)+" + 交接成本" : "待核验"],
     ]) + [policy.reason, confirmation, policy.calendar_warning, data.rollback?.reason].filter(Boolean)
       .map(line => `<p class="field-help">${h(line)}</p>`).join("");
     if (queue.length) {
       const labels = {pending: "待复验", replayed: "已复验", duplicate: "同源同参数合并复验", rejected: "未纳入"};
-      $("#expert-lifecycle-policy").innerHTML += scrollTable([["手动策略包"], ["本轮复验"], ["原因"]], queue.map(item => [
+      $("#expert-lifecycle-policy").innerHTML += scrollTable([["手动策略包"], [direct && !sameRound ? "历史复验" : "本轮复验"], ["原因"]], queue.map(item => [
         h(item.package_id), h(labels[item.state] || "待核对"), h(item.reason || "—"),
       ]));
     }
     const events = arr(data.events).slice(0, 20);
     $("#expert-lifecycle-events").innerHTML = events.length ? scrollTable([["时间"], ["通道"], ["操作"], ["原版本"], ["新版本"], ["原因或政策"]], events.map((event) => [
-      h(dateText(event.created_at || event.at)), h(event.channel === "production" ? "生产" : "研究"), h(actions[event.action] || event.action), h(event.previous_model_id || event.previous_package_id || "—"),
-      h(event.model_id || event.package_id || "—"), h(event.reason || event.details?.reason || event.details?.policy_version || event.details?.evidence_level || "—"),
+      h(dateText(event.created_at || event.at).slice(0,19)), h(event.channel === "production" ? "生产" : "研究"),
+      h(actions[event.action] || event.action), versionCell("原版本", event.previous_package_id || event.previous_model_id),
+      versionCell("新版本", event.package_id || event.model_id), h(historyReason(event)),
     ])) : '<p class="field-help">尚无生产替换记录。</p>';
     trainingEnabled.checked = training.enabled === true;
     if (!intervalEdited) trainingInterval.value = training.interval_sessions || 5;
@@ -191,6 +228,7 @@ function expertSearchSummary(summary) {
     restore.hidden = !(previous?.allowed && previous.target_package_id && data.production);
     restore.textContent = restore.hidden ? "恢复上一版生产" : `恢复上一版 · ${previous.label} · ${previous.target_package_id.slice(0, 12)}`;
     restore.title = restore.hidden ? previous?.reason || "" : `恢复 ${previous.target_package_id}`;
+    window.ExpertConsole?.lifecycle(data);
     loaded = true;
   }
 
@@ -207,14 +245,16 @@ function expertSearchSummary(summary) {
       if (visible() && result.state === "rolled_back") status.textContent = `已恢复生产版本 ${result.label || result.package_id}。`;
     } catch (error) {
       if (error.status === 409) await show();
-      else if (current) render(current);
+      else if (current?.training) render(current);
       root.dataset.state = "attention";
       status.textContent = error.payload?.message || error.message;
     } finally {
       pending = false;
-      if (current) {
+      if (current?.training) {
         controls.querySelectorAll("input, button").forEach((node) => { node.disabled = false; });
         retrain.disabled = ["queued", "running", "training", "preparing"].includes(current.training?.status);
+      } else if (current?.rollback?.allowed) {
+        restore.disabled = typeof readOnlyPreview !== "undefined" && readOnlyPreview;
       }
     }
   }
@@ -232,11 +272,35 @@ function expertSearchSummary(summary) {
       root.dataset.state = "attention";
       state.textContent = loaded ? "状态待刷新" : "读取失败";
       status.textContent = `${loaded ? "页面保留上次核验的版本信息。" : ""}${error.message}`;
+      window.ExpertConsole?.failed(status.textContent);
+      restore.hidden = true;
+      current = null;
+      controls.querySelectorAll("input, button").forEach(node => {node.disabled = true;});
+      try {
+        const recovery = await api("/api/expert/lifecycle/recovery");
+        if (version !== request || !visible()) return;
+        if (recovery.production && recovery.rollback?.allowed && recovery.rollback.target_package_id) {
+          current = recovery;
+          restore.hidden = false;
+          restore.disabled = pending || typeof readOnlyPreview !== "undefined" && readOnlyPreview;
+          restore.textContent = "核验并恢复上一版 · "+recovery.rollback.target_package_id.slice(0,12);
+          restore.title = recovery.rollback.target_package_id;
+          status.textContent += " 已单独核对回退目标。当前生产 v"+recovery.production.revision+"。";
+        } else {
+          status.textContent += " "+(recovery.rollback?.reason || "无可用回退目标。");
+        }
+      } catch (failure) {
+        if (version === request) status.textContent += " 回退目标也无法核验。"+failure.message;
+      }
     } finally {
       if (version === request && visible()) timer = setTimeout(show, 30000);
     }
   }
-  window.addEventListener("hashchange", show);
+  // A tab switch changes only the view. Keep the in-flight read or its refresh timer.
+  window.addEventListener("hashchange", event => {
+    if (visible() && event.oldURL?.split("#")[1]?.split("?")[0] === "expert") return;
+    show();
+  });
   window.addEventListener("expert-settings-changed", show);
   document.addEventListener("visibilitychange", show);
   $("#refresh").addEventListener("click", show);
@@ -357,13 +421,14 @@ const expertTrendLabel = (trend) => {
     const registered = data.registered_rag;
     const candidate = data.candidate;
     const ttl = data.promotion || {};
+    const direct = data.direct?.enabled ? data.direct : null;
     const rows = [
       ["来源专家", h(fallback?.label), h(fallback?.as_of ? `冻结至 ${fallback.as_of}` : "")],
       ["已登记 RAG 归档", modelLink(registered, "normal"), h(registered ? "封存版本，当前生产见上方" : "")],
-      ["当前全量 RAG 候选", modelLink(candidate, ttl.cost || "double"),
+      [direct ? "全量 RAG 历史复验" : "当前全量 RAG 候选", modelLink(candidate, ttl.cost || "double"),
         h([reportRange(candidate?.start, candidate?.end),
           candidate?.scope_count ? `${count(candidate.scope_count)} 股` : "",
-          campaign[candidate?.confirmation_status]].filter(Boolean).join(" · "))],
+          !direct && campaign[candidate?.confirmation_status]].filter(Boolean).join(" · "))],
     ];
     $("#expert-trend-models").innerHTML = scrollTable([["用途"], ["模型"], ["冻结数据或复验范围"]], rows.map(([label, name, status]) =>
       [h(label), name, status]));
@@ -376,7 +441,9 @@ const expertTrendLabel = (trend) => {
     if (ttl.enabled === true && ttl.minimum_gain === 0) {
       detail.push(`证据核验通过后，以${costNames[ttl.cost] || "同档成本"}扣费净收益较高者晋升`);
     }
-    $("#expert-trend-promotion").textContent = detail.join(" · ");
+    $("#expert-trend-promotion").textContent = direct ?
+      (direct.state === "paused" ? "自动接管已暂停。" : "每轮研究第一名通过数据、风险与持仓交接核验后接管。") +
+      "接管后第 5、10、20 个交易日仅作观察。历史复验沿用归档时的规则。" : detail.join(" · ");
     oldModel.hidden = true;
     attribution.hidden = !data.attribution_model?.model_id;
     showTrainingDates();
@@ -1173,13 +1240,14 @@ const expertTrendLabel = (trend) => {
     const checks = receipt?.checks || {};
     const rows = fields.map(([key, label]) => [h(label), key === "independent_oos" && checks[key] === false
       ? "待独立确认" : checks[key] === true ? "通过" : checks[key] === false ? "未通过" : "待核验"]);
-    return panel("完整策略包与晋升状态", `<div class="panel-inset" data-expert-package-state="${h(state)}">
+    return panel("完整策略包登记记录", `<div class="panel-inset" data-expert-package-state="${h(state)}">
+      <p class="field-help">以下为登记时的研究状态。当前执行版本及接管规则见自动进化。</p>
       <dl class="metrics">${metricItems([["工程工件", registered ? names.registered : names[state] || "尚无完整策略包登记收据"],
         ["发布阶段", "研究候选"], ["晋升政策", receipt?.policy_version],
         ["专家内部权重", receipt?.blend ? blendLabel(receipt.blend) : "—"]])}</dl>
       ${receipt?.package_id ? `<dl class="current-model-identity">${identityMetric("完整策略版本", receipt.package_id)}${identityMetric("核验记录", receipt.evaluation_id)}</dl>` : ""}
       <p>${h(receipt?.error || receipt?.reason || receipt?.research_selection?.reason
-        || "训练结果登记后仍为研究候选，由共同融合轮完成同口径独立比较后决定生产替换。")}</p>
+        || "登记结果仅说明该次训练的研究候选状态。")}</p>
       ${scrollTable([["检查"], ["结果"]], rows)}</div>`);
   }
 
@@ -1453,7 +1521,7 @@ const expertTrendLabel = (trend) => {
     controls();
   });
   field("experiment_mode").addEventListener("change", (event) => {
-    const route = {off: "#expert", conditioned: "#expert?mode=trend", rerank: "#expert?mode=trend_rerank"}[event.target.value];
+    const route = {off: "#expert?tab=training", conditioned: "#expert?mode=trend", rerank: "#expert?mode=trend_rerank"}[event.target.value];
     if (route && location.hash !== route) location.hash = route;
   });
   field("pool").addEventListener("change", () => {
@@ -1616,7 +1684,7 @@ const expertTrendLabel = (trend) => {
     const choices = items.map((item) => option(item.run_id,
       [expertRagSourceMode(item), expertRagPeriod(item), item.run_id].filter(Boolean).join(" · ")));
     if (selected && !items.some((item) => item.run_id === selected)) choices.push(option(selected, `归档暂不可用 · ${selected}`));
-    ragSelect.replaceChildren(option("", "KNN＋多模态（原有流程）"), ...choices);
+    ragSelect.replaceChildren(option("", "KNN＋多模态（旧版手动基线）"), ...choices);
     ragSelect.value = selected;
   }
 
@@ -1891,6 +1959,16 @@ const expertTrendLabel = (trend) => {
     const chosen = round?.selected ? [modes[round.selected.entrypoint] || "本轮候选",
       {standard: "普通全样本", supertrend: "SuperTrend 上行样本"}[round.selected.mode],
       `RAG ${round.selected.params?.rag_weight_pct}%`].filter(Boolean).join(" · ") : "";
+    const direct = view?.direct_release;
+    const directMode = direct?.enabled || (typeof window !== "undefined" && window.RoundWinner?.enabled);
+    const archived = directMode && round?.round_id && round.round_id !== direct?.round_id;
+    evolutionRound.textContent = archived ? "查看历史研究报告" : "查看本轮训练报告";
+    if (directMode && view) {
+      evolutionStatus.textContent = note || [message, !archived && chosen,
+        view.promotion_effective ? "按本轮第一名接管" : "自动接管已暂停",
+        !archived && expertSearchSummary(round?.search_summary)].filter(Boolean).join(" · ");
+      return;
+    }
     evolutionStatus.textContent = note || (view ? [message, chosen, expertConfirmationText(round), promotion,
       round?.calendar_warning, expertSearchSummary(round?.search_summary)].filter(Boolean).join(" · ") : "读取自动优化设置…");
   }
@@ -1963,7 +2041,7 @@ const expertTrendLabel = (trend) => {
     const hardware = view.gpu_profile;
     const gpu = search !== "portfolio" ? "" : hardware?.recommended_chunk ? `<p class="field-help">CUDA 实测建议分块 ${count(hardware.recommended_chunk)} · 冻结 ${count(hardware.evaluation_rows)} 行对账通过 · 当前生产使用分块 ${count(view.query_chunk)}</p>` : h(view.gpu_profile_issue || "");
     if (search === "portfolio") settings.push(["CUDA 查询分块", count(view.query_chunk)]);
-    const evidence = joint ? "用贝叶斯 TPE 同时搜索混合权重与组合参数。领先候选和线上策略使用相同交易日、股票池与成本复算。完整区间的全池任务先登记候选，再由共同策略轮完成独立同窗比较和生产替换。"
+    const evidence = joint && window.RoundWinner?.enabled ? "贝叶斯 TPE 搜索混合权重与组合参数。全池方案按同一窗口、股票池与成本复算，本轮第一名通过核验后接管。" : joint ? "用贝叶斯 TPE 同时搜索混合权重与组合参数。领先候选和线上策略使用相同交易日、股票池与成本复算。完整区间的全池任务先登记候选，再由共同策略轮完成独立同窗比较和生产替换。"
       : weight ? "固定冻结对照的组合和费用，复用两路日排名。每组按双倍成本重跑开发窗账本，另用已披露历史窗口复核领先候选。"
       : "复用冻结混合评分。先核验前 12 组，再继续剩余搜索。GPU 分块另行核对吞吐与结果一致性。";
     const activeTuned = view.active_tuned_run_id ? `<p class="field-help">当前生产回退采用优化运行 ${h(view.active_tuned_run_id)}。</p>` : "";
@@ -1989,6 +2067,30 @@ const expertTrendLabel = (trend) => {
     ragSelect.disabled = !defaults || submitting || active(job);
     ragNote.textContent = (rag && !available ? "这份 RAG 归档暂不可用，请重新选择。" : ragCatalog?.error ||
       (!arr(ragCatalog?.items).length ? "可在单次试验或 SuperTrend 上行样本训练生成全量 RAG 归档。" : ""));
+    if (joint && defaults && !available && (rag || !trend)) {
+      const reason = rag ? "所选 RAG 归档暂不可用。" : defaults.reason || "混合策略基线暂不可用。";
+      const items = arr(ragCatalog?.items).filter(item => item.run_id && item.source_run_id &&
+        item.start && item.end && item.start <= item.end && ["standard", "supertrend"].includes(item.mode))
+        .sort((a, b) => b.end.localeCompare(a.end));
+      const source = items.find(item => item.mode === "standard") || items[0];
+      if (ragCatalog?.error || (source && !limits)) {
+        ragNote.textContent = reason + (ragCatalog?.error || "归档优化参数缺失。") + " 请刷新后重试。";
+      } else if (!source) {
+        ragNote.textContent = reason + "请先通过单次试验或 SuperTrend 上行样本训练生成全量 RAG 归档。";
+      } else {
+        ragNote.textContent = reason + "可改用全量 RAG 归档，选择后锁定股票池、日期和费用。 ";
+        const choose = document.createElement("button");
+        choose.type = "button";
+        choose.className = "table-button";
+        choose.textContent = `选择${expertRagSourceMode(source)} · ${expertRagPeriod(source)}`;
+        choose.disabled = ragSelect.disabled || !!previewPending;
+        choose.addEventListener("click", () => {
+          ragSelect.value = source.run_id;
+          ragSelect.dispatchEvent(new Event("input", {bubbles:true}));
+        });
+        ragNote.append(choose);
+      }
+    }
     if (rag && available) {
       ragNote.textContent = invalidBudget ? `试验组数须为 1 至 ${trials.max} 的整数。` :
         `当前范围最多 ${trials.max} 组。` + (trials.valueAsNumber <= limits.startup_trials ?
@@ -2002,7 +2104,7 @@ const expertTrendLabel = (trend) => {
       (!rag && trend && previewedTrend !== JSON.stringify(trialInputs(search)));
     $("#expert-bayesian-trend-choice").hidden = rag;
     form.elements.trend_mode.disabled = !defaults || submitting || rag;
-    evolution.hidden = !joint || trend || rag;
+    evolution.hidden = !joint || ((trend || rag) && !globalThis.RoundWinner?.enabled);
     renderTrendFields(search, submitting);
     if (rag) trendFields.hidden = trendFields.disabled = true;
     pause.hidden = !active(job) || job?.phase === "production_comparison";
@@ -2151,10 +2253,11 @@ const expertTrendLabel = (trend) => {
     const checks = [["cash", "现金"], ["equity", "权益"], ["next_session", "次日成交"],
       ["no_leakage", "时点核验"], ["risk_constraints", "风险约束"]].map(([key, label]) =>
       `${label}：${receipt.checks?.[key] === true ? "通过" : receipt.checks?.[key] === false ? "未通过" : "待核验"}`).join(" · ");
-    output.insertAdjacentHTML("afterbegin", panel("完整策略包与晋升状态", `<div class="panel-inset" data-expert-package-summary="${h(state)}">
+    output.insertAdjacentHTML("afterbegin", panel("完整策略包登记记录", `<div class="panel-inset" data-expert-package-summary="${h(state)}">
+      <p class="field-help">以下为登记时的研究状态。当前执行版本及接管规则见自动进化。</p>
       <p><strong>${h(registered ? "完整策略包已登记" : labels[state] || "完整策略包待核验")}</strong> · 研究候选</p>
-      <p>${h(receipt.error || receipt.reason || receipt.research_selection?.reason || "等待共同策略轮次的同口径独立确认，再由统一规则决定生产替换。")}</p>
-      <p class="field-help">${h(checks)} · 独立同窗确认：${receipt.checks?.independent_oos === true ? "已核验，等待晋升决定" : "待确认"}</p>
+      <p>${h(receipt.error || receipt.reason || receipt.research_selection?.reason || "登记结果仅说明该次优化的研究候选状态。")}</p>
+      <p class="field-help">${h(checks)} · 独立同窗确认：${receipt.checks?.independent_oos === true ? "已核验" : "待确认"}</p>
       ${receipt.package_id ? `<dl class="current-model-identity">${identityMetric("完整策略版本", receipt.package_id)}${identityMetric("核验记录", receipt.evaluation_id)}</dl>` : ""}</div>`));
   }
 
@@ -2278,7 +2381,7 @@ const expertTrendLabel = (trend) => {
     clearTimeout(timer);
     if (pending.has(search)) return;
     if (!active(job)) {
-      if (search === "joint" && !ragSelect.value && evolutionView?.enabled) {
+      if (search === "joint" && !evolution.hidden && evolutionView?.enabled) {
         timer = setTimeout(async () => {
           await refreshEvolution(version);
           schedule(version, search);

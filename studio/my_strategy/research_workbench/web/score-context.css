@@ -1,0 +1,21 @@
+.score-origin,.score-calendar {overflow-wrap:anywhere; margin:10px 0; font-size:13px}
+.score-origin,.score-calendar summary {padding:10px 12px; background:var(--surface-soft,rgba(82,133,129,.08));border-radius:7px}
+.score-calendar summary {cursor:pointer;font-weight:600}
+.score-months {max-height:300px;overflow:auto;padding:4px}
+.score-month {display:flex;align-items:baseline;gap:10px;padding:5px 0;border-bottom:1px solid var(--rule)}
+.score-month time {flex:0 0 64px;font-variant-numeric:tabular-nums}
+.score-month div,.score-legend {display:flex;gap:4px;flex-wrap:wrap}
+.score-legend {gap:12px;margin:10px 3px}
+.score-legend span:before {display:inline-block;content:"";background:var(--kind);height:8px;width:8px;border-radius:2px;margin-right:4px}
+.score-calendar [data-kind] {--kind:#0b8676}
+.score-calendar [data-kind=verification] {--kind:#cf5441}
+.score-calendar [data-kind=warmup] {--kind:#b8771c}
+.score-calendar [data-kind=no_close] {--kind:#85749d}
+.score-calendar [data-kind=outside] {--kind:#83939a}
+.score-calendar [data-kind=other] {--kind:#698ccc}
+.score-month button {border:0;border-bottom:3px solid var(--kind);background:color-mix(in srgb,var(--kind) 12%,transparent);color:inherit;border-radius:4px;cursor:pointer;padding:4px;font:12px/1.4 ui-monospace,monospace;min-width:26px}
+.score-month button[aria-pressed=true],.score-month button:hover {outline:2px solid currentColor;outline-offset:1px}
+.score-contribution {display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin:12px 0}
+.score-contribution>div {display:flex;align-items:center;gap:9px;font-size:12px;font-variant-numeric:tabular-nums}
+.score-contribution meter {flex:1;min-width:48px;height:15px;accent-color:var(--teal)}
+.score-contribution meter::-webkit-meter-optimum-value {background:var(--teal)}

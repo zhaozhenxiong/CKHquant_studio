@@ -419,6 +419,9 @@ def main() -> int:
     action.add_argument("--prepare", action="store_true", help="Seal protocol and original input hashes.")
     action.add_argument("--run-id", help="Run the previously prepared study.")
     args = parser.parse_args()
+    from my_strategy.cli import require_legacy_command
+
+    require_legacy_command()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     if args.prepare:
         path = prepare()

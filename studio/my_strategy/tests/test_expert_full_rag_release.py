@@ -182,3 +182,14 @@ def test_first_round_incumbent_uses_original_sealed_source_receipt(automatic, mo
     active = release.current_incumbent(reg)
     assert {key: active[key] for key in receipt} == receipt
     assert "source_sha256" not in candidate
+
+
+def test_new_policy_cannot_bypass_unified_preflight_via_legacy_release(automatic, monkeypatch, tmp_path):
+    reg, _, seal = automatic
+    report = seal("v2", .01, .3)
+    result = release._prospective_returns(report)
+    report["selection_policy"] = {"version": "quality_rank_v2"}
+    result["promotion_gate"] = {"passed": True}
+    monkeypatch.setattr(release, "_prospective_checked", lambda _: (tmp_path / "reports/v2.json", report, result, "a" * 64))
+    assert release.consider("v2", reg)["state"] == "unified_lifecycle_required"
+    assert reg.champion(release.KIND) is None

@@ -1,0 +1,412 @@
+/* Stored V3 charts inherit the surrounding workbench palette and tabular numerals. */
+.v3-structure {
+  --violet: #6d28d9;
+  --plot-height: clamp(430px, 57vh, 650px);
+  container-type: inline-size;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.55;
+}
+.dark .v3-structure {
+  --violet: #c3a5fc;
+}
+.v3-structure [hidden] {
+  display: none !important;
+}
+.v3-structure
+  :where(
+    .vs-tools,
+    .vs-actions,
+    .vs-switch,
+    .vs-layers,
+    .vs-window,
+    .vs-slide,
+    .vs-tabs,
+    .vs-quote,
+    #stock-research-selection
+  ) {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px 13px;
+}
+.v3-structure :is(.vs-tools, .vs-window) {
+  justify-content: space-between;
+}
+.v3-structure :is(.vs-actions, .vs-switch) {
+  gap: 5px;
+}
+.v3-structure .vs-switch {
+  gap: 2px;
+  background: var(--wash);
+  padding: 3px;
+  border-radius: 7px;
+}
+.v3-structure :is(button, select) {
+  padding: 4px 9px;
+  min-height: 30px;
+}
+.v3-structure .vs-switch button {
+  background: transparent;
+  border-color: transparent;
+}
+.v3-structure .vs-switch button:is(.active, [aria-pressed="true"]) {
+  background: var(--card);
+  box-shadow: 0 1px 3px #122f401c;
+  color: var(--main);
+  font-weight: 650;
+  border-color: var(--edge);
+}
+.v3-structure .vs-layers {
+  margin: 12px 0 8px;
+  border-top: 1px solid var(--edge);
+  padding-top: 9px;
+  color: var(--muted);
+}
+.v3-structure .vs-layers label {
+  display: flex;
+  align-items: center;
+  white-space: nowrap;
+  cursor: pointer;
+  min-height: 24px;
+  gap: 5px;
+}
+.v3-structure .vs-layers label:has(:checked) {
+  color: var(--ink);
+}
+.v3-structure .vs-layers label:has(:disabled) {
+  opacity: 0.53;
+  cursor: default;
+}
+.v3-structure .vs-layers input {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  padding: 0;
+}
+.v3-structure .vs-layers input[data-research-layer="supertrend"] {
+  accent-color: var(--violet);
+}
+.v3-structure .vs-read {
+  padding: 10px 13px;
+  background: var(--wash);
+  border-left: 3px solid var(--main);
+  color: var(--muted);
+}
+.v3-structure .vs-quote {
+  gap: 3px 18px;
+  min-height: 24px;
+}
+.v3-structure .vs-quote span {
+  white-space: nowrap;
+}
+.v3-structure .vs-quote :is(b, strong) {
+  font-weight: 650;
+  color: var(--ink);
+}
+.v3-structure .vs-quote .vs-purple {
+  color: var(--violet);
+}
+.v3-structure :is(.vs-quote .vs-up, .stock-chart-side-buy) {
+  color: var(--red);
+}
+.v3-structure :is(.vs-quote .vs-down, .stock-chart-side-sell) {
+  color: var(--main);
+}
+.v3-structure :is(.vs-warn, .vs-quote .vs-warn) {
+  color: var(--ochre);
+}
+.v3-structure .vs-sub,
+.v3-structure #stock-research-indicator-readout {
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 5px;
+}
+.v3-structure .vs-layout {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  margin-top: 10px;
+  min-width: 0;
+}
+.v3-structure .vs-left {
+  flex: 1;
+  min-width: 0;
+}
+.v3-structure .stock-research-svg-wrap {
+  position: relative;
+}
+.v3-structure svg {
+  width: 100%;
+  display: block;
+}
+.v3-structure #stock-research-svg {
+  height: var(--plot-height);
+  touch-action: pan-y;
+  cursor: crosshair;
+  user-select: none;
+}
+.v3-structure svg text {
+  font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
+  font-size: 11px;
+  fill: var(--muted);
+}
+.v3-structure svg .chart-label {
+  paint-order: stroke;
+  stroke-width: 3px;
+  stroke: var(--card);
+  fill: var(--ink);
+}
+.v3-structure svg [data-fill] {
+  pointer-events: none;
+}
+.v3-structure [data-trace] {
+  height: 76px;
+  cursor: crosshair;
+}
+.v3-structure .vs-cursor {
+  stroke: var(--muted);
+  stroke-width: 0.85;
+  stroke-dasharray: 3 3;
+  fill: none;
+}
+.v3-structure .vs-grid {
+  stroke: var(--edge);
+  fill: none;
+}
+.v3-structure .stock-research-tooltip {
+  pointer-events: none;
+  position: absolute;
+  max-width: min(275px, 96%);
+  background: var(--card);
+  color: var(--ink);
+  border: 1px solid var(--edge);
+  border-radius: 6px;
+  box-shadow: 0 3px 12px #122f4020;
+  padding: 7px 10px;
+  z-index: 3;
+}
+.v3-structure #stock-research-chip-profile {
+  flex: 0 0 150px;
+  min-width: 0;
+  position: relative;
+  padding-left: 6px;
+  border-left: 1px solid var(--edge);
+  color: var(--muted);
+  font-size: 12px;
+}
+.v3-structure #stock-research-chip-profile svg {
+  height: var(--plot-height);
+}
+.v3-structure .stock-research-chip-caption {
+  display: grid;
+  gap: 1px;
+  position: absolute;
+  left: 6px;
+  right: 0;
+  bottom: 0;
+}
+.v3-structure .stock-research-chip-caption strong {
+  color: var(--ink);
+}
+.v3-structure .vs-window {
+  color: var(--muted);
+  margin-top: 5px;
+  font-size: 12px;
+}
+.v3-structure .vs-slide {
+  gap: 6px;
+  flex: 1;
+  min-width: 180px;
+  flex-wrap: nowrap;
+}
+.v3-structure .vs-slide input {
+  flex: 1;
+  min-width: 0;
+  height: 20px;
+  padding: 0;
+  accent-color: var(--main);
+  cursor: ew-resize;
+}
+.v3-structure:has(.stock-research-expanded) {
+  container-type: normal;
+}
+.v3-structure .stock-research-svg-wrap svg .chart-label {
+  display: none;
+}
+.v3-structure #stock-research-selection {
+  margin-top: 8px;
+  color: var(--main);
+}
+.v3-structure .vs-workspace:is(:fullscreen, .stock-research-expanded) {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  padding: 16px;
+  overflow: auto;
+  background: var(--card);
+  width: 100%;
+  height: 100dvh;
+  --plot-height: max(380px, calc(100dvh - 385px));
+}
+body.stock-research-expanded-open {
+  overflow: hidden;
+}
+.v3-structure .vs-evidence {
+  margin-top: 17px;
+  padding-top: 14px;
+  border-top: 1px solid var(--edge);
+}
+.v3-structure #stock-research-summary {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin: 12px 0;
+}
+.v3-structure #stock-research-summary section {
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  padding: 0 12px 0 0;
+}
+.v3-structure #stock-research-summary section + section {
+  border-left: 1px solid var(--edge);
+  padding-left: 15px;
+}
+.v3-structure #stock-research-summary h3 {
+  font-size: 12px;
+  color: var(--muted);
+  font-weight: 500;
+}
+.v3-structure #stock-research-summary strong {
+  display: block;
+  margin: 2px 0;
+  font-size: 15px;
+}
+.v3-structure #stock-research-summary p,
+.v3-structure .stock-research-note {
+  color: var(--muted);
+  font-size: 12px;
+}
+.v3-structure .vs-tabs {
+  border-bottom: 1px solid var(--edge);
+  margin: 12px 0;
+  gap: 10px;
+}
+.v3-structure .vs-tabs button {
+  padding: 8px 2px;
+  border: 0;
+  border-radius: 0;
+  border-bottom: 2px solid transparent;
+  color: var(--muted);
+}
+.v3-structure .vs-tabs button[aria-selected="true"] {
+  color: var(--main);
+  border-color: currentColor;
+  font-weight: 650;
+}
+.v3-structure :is(.vs-scroll, #stock-research-source-events) {
+  overflow: auto;
+  max-height: 288px;
+  scrollbar-width: thin;
+}
+.v3-structure #stock-research-source-events article {
+  display: grid;
+  grid-template-columns: minmax(122px, 0.85fr) minmax(156px, 1.5fr) 2fr;
+  gap: 16px;
+  align-items: center;
+  border-bottom: 1px solid var(--edge);
+  padding: 10px 2px;
+}
+.v3-structure #stock-research-source-events article header {
+  display: grid;
+  position: static;
+  gap: 0;
+  padding: 0;
+  margin: 0;
+  min-height: 0;
+  border: 0;
+  background: transparent;
+  font-weight: 650;
+}
+.v3-structure #stock-research-source-events article :is(time, p) {
+  font-weight: 400;
+  font-size: 12px;
+  color: var(--muted);
+}
+@container (max-width:720px) {
+  .v3-structure .vs-layout {
+    flex-direction: column;
+  }
+  .v3-structure #stock-research-chip-profile {
+    --stock-chip-stacked: 1;
+    flex-basis: auto;
+    border-left: 0;
+    padding: 0;
+    border-top: 1px solid var(--edge);
+  }
+  .v3-structure #stock-research-chip-profile svg {
+    height: 132px;
+  }
+  .v3-structure .stock-research-chip-caption {
+    position: static;
+    display: flex;
+    gap: 4px 12px;
+    flex-wrap: wrap;
+  }
+  .v3-structure .vs-workspace {
+    --plot-height: 424px;
+  }
+  .v3-structure :is(button, select) {
+    min-height: 34px;
+  }
+  .v3-structure .vs-quote {
+    gap: 2px 11px;
+  }
+  .v3-structure .vs-layers {
+    gap: 2px 12px;
+  }
+  .v3-structure .vs-layers label {
+    min-height: 30px;
+  }
+  .v3-structure .vs-slide {
+    flex-basis: 100%;
+    order: 3;
+  }
+  .v3-structure #stock-research-summary {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+  .v3-structure #stock-research-summary section + section {
+    padding: 0;
+    border: none;
+  }
+  .v3-structure #stock-research-source-events article {
+    grid-template-columns: 1fr 1.65fr;
+    gap: 6px;
+  }
+  .v3-structure #stock-research-source-events article p {
+    grid-column: 1/-1;
+  }
+}
+@container (max-width:450px) {
+  .v3-structure .vs-read {
+    padding: 7px;
+    font-size: 12px;
+  }
+  .v3-structure .vs-switch {
+    padding: 2px;
+    gap: 0;
+  }
+  .v3-structure .vs-switch button {
+    padding: 5px 6px;
+    font-size: 12px;
+  }
+  .v3-structure .vs-quote {
+    gap: 1px 8px;
+  }
+  .v3-structure .vs-tabs {
+    gap: 7px;
+    font-size: 12px;
+  }
+}

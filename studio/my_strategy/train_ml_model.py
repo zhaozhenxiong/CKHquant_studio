@@ -585,6 +585,9 @@ def main() -> None:
     parser.add_argument("--run-id", default="", help="Optional shared run_id for artifacts and registry lineage.")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
+    from my_strategy.cli import require_legacy_command
+
+    require_legacy_command()
 
     stocks, stock_source = resolve_stocks(args.stocks, max_stocks=args.max_stocks or None)
     if not stocks:

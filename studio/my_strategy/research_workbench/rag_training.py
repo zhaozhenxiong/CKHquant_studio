@@ -218,6 +218,9 @@ def main() -> int:
     parser.add_argument("--iterations", type=int, default=120)
     parser.add_argument("--threads", type=int, default=6)
     args = parser.parse_args()
+    from my_strategy.cli import require_legacy_command
+
+    require_legacy_command()
     if args.iterations < 1 or args.threads < 1:
         parser.error("训练预算及线程数必须为正整数。")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")

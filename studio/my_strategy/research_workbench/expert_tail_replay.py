@@ -40,10 +40,21 @@ KEYS = ["date", "stock"]
 # 逐值重算核对，复现不了同样拒绝，所以漂移只能在数值完全一致时被放过。
 DISCLOSED_DRIFT = {"knn_backend.py", "expert_hybrid_study.py", "expert_tail_replay.py"}
 RECONCILED_RESEARCH_SOURCES = {
+    # V3 dispatch guard with the same Studio overseas archive alias as v2.
+    # This exact source differs from the reviewed e46fe3d7 version only in OVERSEAS_ID.
+    (
+        "326e56692cfd5818d842b9333deb8dcc22171c38aa5c0f229a7f31bd2834903b",
+        "aed633e8d85a153d1e4451e3fc70273d1abe468fe2e628296b364209c9b2e1c8",
+    ),
     # Studio changes only the default overseas archive alias. Quantile checks still apply.
     (
         "326e56692cfd5818d842b9333deb8dcc22171c38aa5c0f229a7f31bd2834903b",
         "9a7dd357abfdb071340cec5d530ac7d2aa77ef8d82ee8a7d0d9178d6a03644d5",
+    ),
+    # The V3 entry guard changes only CLI dispatch. Verify all archived quantiles as before.
+    (
+        "326e56692cfd5818d842b9333deb8dcc22171c38aa5c0f229a7f31bd2834903b",
+        "e46fe3d771583bedf3e70c61f10a44c38972cc428e17caff9c7559780f2d8ae3",
     ),
     # Versioned training snapshots only alter freeze routing. Frozen tail
     # inference must still reproduce every archived multimodal quantile.
@@ -751,6 +762,22 @@ def _reconcile_blend(latest) -> int:
     return len(archived)
 
 
+def _knn_continuation(combined: pd.DataFrame, eligible: pd.Series, frozen_end: str,
+                      tail: pd.DataFrame) -> tuple[pd.DataFrame, np.ndarray]:
+    """Replay every eligible session after the fold, then return positions for this batch only.
+
+    Both crossover states and the pool of matured online neighbours depend on
+    earlier tail dates. Passing only requested rows changes the same day's
+    score when a daily close and a longer replay use different start dates.
+    """
+    history = combined.loc[eligible & combined["date"].gt(pd.Timestamp(frozen_end))
+                           & combined["date"].le(tail["date"].max())]
+    positions = history.index.get_indexer(tail.index)
+    if (np.any(positions < 0) or not history.iloc[positions][KEYS].equals(tail[KEYS])):
+        raise ValueError("请求的尾段股票日无法对齐冻结折后的连续 KNN 历史。")
+    return history, positions
+
+
 def _forecast_tail(*, latest, report, config: dict, hybrid: dict, fold: dict, offsets, code: dict,
                    combined: pd.DataFrame, training_eligible: pd.Series, train: pd.DataFrame, cal: pd.DataFrame,
                    evaluation: pd.DataFrame, tail: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
@@ -759,12 +786,17 @@ def _forecast_tail(*, latest, report, config: dict, hybrid: dict, fold: dict, of
     from .expert_hybrid_study import KNN_ARM, _blend_predictions
     from .inference_source import load_knn_forecaster
 
-    rows = pd.concat([cal, evaluation, tail])
+    continuation, positions = _knn_continuation(combined, training_eligible, latest.end, tail)
+    rows = pd.concat([cal, evaluation, continuation])
     backend = hybrid["knn"]["signal"]["backend"]
     forecast_experts, archived_knn_loaded = load_knn_forecaster(latest.path, config)
     conditioned = config.get("trend_training") is not None
     history = ({"signal_history": combined[["date", "stock", "high", "low", "close", "volume"]]}
                if conditioned else {})
+    if conditioned:
+        from inspect import signature
+        if "knn_provenance" in signature(forecast_experts).parameters:
+            history["knn_provenance"] = True
     forecast = forecast_experts(
         train, rows, names=(KNN_ARM,), knn_device=backend["requested_device"],
         knn_query_chunk=int(backend.get("query_chunk", 256)), **history,
@@ -786,7 +818,7 @@ def _forecast_tail(*, latest, report, config: dict, hybrid: dict, fold: dict, of
         left.iloc[:, 2:].to_numpy(dtype=float), right.iloc[:, 2:].to_numpy(dtype=float), rtol=0, atol=1e-12,
     ):
         raise ValueError("新增尾段前重放的旧 KNN 原始分位数与归档不一致，拒绝续算。")
-    raw_tail = forecast.quantiles[len(cal) + len(evaluation):]
+    raw_tail = forecast.quantiles[len(cal) + len(evaluation) + positions]
     shifted = np.sort(raw_tail, axis=1) + offsets
     calibrated = np.sort(shifted, axis=1)
     knn = models._prediction_table(calibrated, tail.index).join(pd.DataFrame(
@@ -823,10 +855,18 @@ def _forecast_tail(*, latest, report, config: dict, hybrid: dict, fold: dict, of
         raise ValueError("新增多模态预测与 KNN 股票日不对齐。")
     mixed = _blend_predictions(knn, native)
     scores = tail[["date", "stock", "trade_date", "label_end", "target"]].join(mixed)
+    if conditioned and getattr(forecast, "provenance", None) is not None:
+        proof = forecast.provenance.iloc[len(cal) + len(evaluation) + positions]
+        if not proof.index.equals(tail.index):
+            raise ValueError("尾段趋势近邻证据与输入股票日不一致。")
+        scores = scores.join(proof, validate="one_to_one")
     both = mixed["effective_multimodal_weight"].eq(0.4)
     evidence = {
         "model_run_id": latest.path.name, "model_fold": latest.fold,
         "knn_backend": forecast.evidence["backend"], "multimodal_devices": devices,
+        "knn_continuation": {"policy": "all_eligible_after_frozen_fold_v1",
+                             "first_session": str(continuation["date"].min().date()),
+                             "sessions": int(continuation["date"].nunique()), "rows": len(continuation)},
         "knn_calibration_offsets": offsets.tolist(), "archived_raw_knn_verified_rows": len(evaluation),
         "knn_backend_reconciliation": "full_archived_evaluation_raw_quantiles_atol_1e-12",
         "archived_native_verified_rows": native_verified,

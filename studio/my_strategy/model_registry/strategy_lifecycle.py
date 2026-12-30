@@ -15,10 +15,11 @@ import logging
 from math import isfinite
 from pathlib import Path
 import sqlite3
-from typing import Any
+from typing import Any, Callable
 
 from my_strategy.core.run_context import stable_hash
 from .registry import ModelRegistry, default_registry
+from . import direct_policy
 
 SCHEMA = "khquant_strategy_package_v1"
 EVALUATION_SCHEMA = "khquant_strategy_evaluation_v1"
@@ -37,6 +38,11 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
         "create table if not exists strategy_events (event_id integer primary key autoincrement, channel text not null, action text not null, previous_package_id text, package_id text, revision integer not null, evaluation_id text, details_json text not null, created_at text not null)",
     ):
         conn.execute(sql)
+
+
+def _v3_only(conn: sqlite3.Connection) -> bool:
+    """Only the backed-up V3 cutover transaction installs this marker."""
+    return conn.execute("select 1 from sqlite_master where type='table' and name='strategy_v3_cutover'").fetchone() is not None
 
 
 def _now() -> str:
@@ -112,6 +118,9 @@ def register_package(manifest: dict, registry: ModelRegistry | None = None, *, l
     package_id = stable_hash(sealed)
     payload = _json(sealed)
     with registry._connect() as conn:
+        conn.execute("begin immediate")
+        if _v3_only(conn) or sealed["kind"] == "adaptive_v3":
+            raise ValueError("V3 策略须经专属登记和准入检查。")
         conn.execute("insert or ignore into strategy_packages values (?, ?, ?)", (package_id, payload, _now()))
         row = conn.execute("select manifest_json from strategy_packages where package_id=?", (package_id,)).fetchone()
         if row["manifest_json"] != payload:
@@ -153,7 +162,11 @@ def _readable(package_id: str, manifest: dict, *, channel: str | None = None,
 def _publication_evidence(conn: sqlite3.Connection, package_id: str, evaluation_id: str) -> dict:
     """Verify a committed publication using immutable small report receipts."""
     evidence = _evaluation(conn, package_id, evaluation_id)
+    if evidence.get("basis") == direct_policy.POLICY:
+        direct_policy.verify_publication(conn, package_id, evaluation_id, evidence)
+        return evidence
     if (not all(evidence["checks"][key] for key in CHECKS)
+            or _policy_blockers(_package(conn, package_id), evidence)
             or evidence["candidate_net_return"] <= evidence["incumbent_net_return"]):
         raise ValueError("生产策略的独立比较证据不再满足已发布政策。")
     event = conn.execute(
@@ -165,7 +178,36 @@ def _publication_evidence(conn: sqlite3.Connection, package_id: str, evaluation_
     details = json.loads(event["details_json"])
     if details.get("comparison_id") != evidence["comparison_id"] or details.get("policy_version") != POLICY:
         raise ValueError("实际发布事件与封存比较口径不同。")
+    if (details.get("preflight") != evidence.get("preflight")
+            or evidence.get("incumbent_revision", event["revision"] - 1) != event["revision"] - 1):
+        raise ValueError("生产交接凭证或上一版修订号与发布事件不一致。")
     return evidence
+
+
+def _policy_blockers(manifest: dict, evidence: dict) -> list[str]:
+    """Enforce the sealed rule at commit and on reads. Legacy releases retain their policy."""
+    gate = evidence.get("comparison", {}).get("promotion_gate") or {}
+    if "selection_policy" in manifest or gate:
+        if gate.get("passed") is not True or gate.get("blockers"):
+            return list(gate.get("blockers") or ["promotion_gate"])
+        handover = evidence.get("preflight") or {}
+        cost = handover.get("switch_cost")
+        if (handover.get("package_id") != evidence["package_id"] or not handover.get("ledger_run_id")
+                or type(cost) not in (int, float) or not isfinite(cost) or cost < 0):
+            return ["handover"]
+        policy = manifest.get("selection_policy") or {}
+        minimum = policy.get("gates", {}).get("min_edge")
+        if (not policy.get("version") or gate.get("version") != policy["version"]
+                or type(minimum) not in (float, int) or not isfinite(minimum) or minimum < 0
+                or gate.get("switch_cost") != cost or gate.get("required_edge") != cost + minimum
+                or not handover.get("previous_run_id") or not handover.get("day")
+                or handover.get("previous_package_id") != evidence["compared_incumbent_id"]
+                or not evidence.get("incumbent_revision")
+                or handover.get("previous_revision") != evidence["incumbent_revision"]):
+            return ["promotion_gate"]
+        if evidence["candidate_net_return"] - evidence["incumbent_net_return"] <= cost + minimum + 1e-12:
+            return ["switch_cost"]
+    return []
 
 
 def _report_artifacts(manifest: dict) -> None:
@@ -179,6 +221,10 @@ def _resolve(conn: sqlite3.Connection, channel: str, *, verify_evidence: bool = 
     if conn.execute("select 1 from sqlite_master where type='table' and name='strategy_aliases'").fetchone() is None:
         return None
     row = conn.execute("select * from strategy_aliases where channel=?", (channel,)).fetchone()
+    if _v3_only(conn):
+        from . import v3_lifecycle
+
+        return v3_lifecycle._resolve(conn, channel, row)
     if row is None:
         return None
     manifest = _package(conn, row["package_id"])
@@ -186,11 +232,15 @@ def _resolve(conn: sqlite3.Connection, channel: str, *, verify_evidence: bool = 
         event = conn.execute("select package_id, evaluation_id from strategy_events where channel='production' and revision=? order by event_id desc limit 1", (row["revision"],)).fetchone()
         if event is None or (event["package_id"], event["evaluation_id"]) != (row["package_id"], row["evaluation_id"]):
             raise ValueError("生产通道与实际发布事件的版本或代次不一致。")
+    evidence = {}
     if channel == "production" and row["evaluation_id"] and verify_evidence:
-        _publication_evidence(conn, row["package_id"], row["evaluation_id"])
+        evidence = _publication_evidence(conn, row["package_id"], row["evaluation_id"])
         _report_artifacts(manifest)
-    return _readable(row["package_id"], manifest, channel=channel,
-                     revision=row["revision"], evaluation_id=row["evaluation_id"])
+    result = _readable(row["package_id"], manifest, channel=channel,
+                       revision=row["revision"], evaluation_id=row["evaluation_id"])
+    if evidence.get("basis") == direct_policy.POLICY:
+        result["evidence_level"] = "development"
+    return result
 
 
 def resolve(channel: str = "production", registry: ModelRegistry | None = None) -> dict | None:
@@ -254,6 +304,43 @@ def events(registry: ModelRegistry | None = None, *, limit: int = 30) -> list[di
         return _events(conn, limit)
 
 
+def committed_publication(round_id: str, registry: ModelRegistry | None = None) -> dict | None:
+    """Recover an interrupted release from its immutable activation, even after a later rollback."""
+    registry = registry or default_registry()
+    with registry._connect() as conn:
+        conn.execute("begin")
+        if conn.execute("select 1 from sqlite_master where name='strategy_events' and type='table'").fetchone() is None:
+            return None
+        row = conn.execute("""
+            select e.* from strategy_events e join strategy_packages p on e.package_id=p.package_id
+            where e.channel='production' and e.action='activated' and json_extract(p.manifest_json, '$.run_id')=?
+            order by e.revision desc limit 1
+        """, (round_id,)).fetchone()
+        if row is None:
+            return None
+        package_id, evaluation_id = row["package_id"], row["evaluation_id"]
+        manifest = _package(conn, package_id)
+        evidence = _publication_evidence(conn, package_id, evaluation_id)
+        direct = evidence.get("basis") == direct_policy.POLICY
+        previous = evidence["previous_package_id"] if direct else evidence["compared_incumbent_id"]
+        if manifest["run_id"] != round_id or row["previous_package_id"] != previous:
+            raise ValueError("生产发布记录和确认对照不一致。")
+        active = conn.execute("select package_id,revision from strategy_aliases where channel='production'").fetchone()
+        if (active is None or active["revision"] < row["revision"]
+                or active["revision"] == row["revision"] and active["package_id"] != package_id):
+            raise ValueError("当前生产版本与登记事件不一致。")
+        publication_id = json.loads(row["details_json"]).get("publication_id")
+        comparison = {**(evidence.get("comparison") or {}),
+                      "compared_incumbent_id": evidence["compared_incumbent_id"],
+                      "candidate_net_return": evidence["candidate_net_return"],
+                      "incumbent_net_return": evidence["incumbent_net_return"]}
+        return {"state": "activated", "package_id": package_id, "evaluation_id": evaluation_id,
+                "revision": row["revision"], "publication_id": publication_id, "recovered": True,
+                "superseded": active["revision"] > row["revision"], "comparison": None if direct else comparison,
+                **({"basis": direct_policy.POLICY, "previous_package_id": previous} if direct else {}),
+                "preflight": evidence.get("preflight")}
+
+
 def context(registry: ModelRegistry | None = None) -> dict:
     """Return both aliases from one SQLite read snapshot and a separate expert."""
     from .expert_release import source_strategy
@@ -261,6 +348,10 @@ def context(registry: ModelRegistry | None = None) -> dict:
     registry = registry or default_registry()
     with registry._connect() as conn:
         conn.execute("begin")
+        if _v3_only(conn):
+            from . import v3_lifecycle
+
+            return v3_lifecycle._context(conn)
         production, research = (_resolve(conn, lane) for lane in CHANNELS)
         restore = _rollback_plan(conn, production)
         manual_ids = list(dict.fromkeys(row["package_id"] for row in _manual_candidate_rows(conn)))
@@ -295,6 +386,8 @@ def record_evaluation(package_id: str, evidence: dict, registry: ModelRegistry |
     evaluation_id = stable_hash(sealed)
     with registry._connect() as conn:
         conn.execute("begin immediate")
+        if _v3_only(conn):
+            raise ValueError("V3 不能使用旧版评估入口。")
         _package(conn, package_id)
         if sealed["compared_incumbent_id"] is not None:
             _package(conn, sealed["compared_incumbent_id"])
@@ -359,15 +452,29 @@ def manual_rag_candidates(registry: ModelRegistry | None = None) -> list[dict]:
     return results
 
 
+def _publication_id(action: str, package_id: str, revision: int, evaluation_id: str | None,
+                    previous: str | None, preflight: dict | None) -> str:
+    # Bind the handover independently of the new model's potentially unreadable files.
+    return stable_hash({"action": action, "package_id": package_id, "revision": revision,
+                        "evaluation_id": evaluation_id, "previous": previous,
+                        **({"preflight": preflight} if preflight else {})})
+
+
 def _switch(conn: sqlite3.Connection, channel: str, package_id: str, previous: dict | None,
-            evaluation_id: str | None, action: str, details: dict) -> dict:
+            evaluation_id: str | None, action: str, details: dict, *, v3: bool = False) -> dict:
+    if _v3_only(conn) != v3:
+        raise ValueError("策略通道已隔离，禁止跨版本发布或回退。")
     revision = previous["revision"] + 1 if previous else 1
     stamp = _now()
+    if channel == "production":
+        details = {**details, "publication_id": _publication_id(action, package_id, revision, evaluation_id,
+                   previous and previous["package_id"], details.get("preflight"))}
     conn.execute("insert into strategy_aliases values (?, ?, ?, ?, ?) on conflict(channel) do update set package_id=excluded.package_id, revision=excluded.revision, evaluation_id=excluded.evaluation_id, updated_at=excluded.updated_at",
                  (channel, package_id, revision, evaluation_id, stamp))
     conn.execute("insert into strategy_events(channel, action, previous_package_id, package_id, revision, evaluation_id, details_json, created_at) values (?, ?, ?, ?, ?, ?, ?, ?)",
                  (channel, action, previous["package_id"] if previous else None, package_id, revision, evaluation_id, _json(details), stamp))
-    return {"state": action, **_readable(package_id, _package(conn, package_id), channel=channel,
+    return {"state": action, **({"publication_id": details["publication_id"]} if channel == "production" else {}),
+            **_readable(package_id, _package(conn, package_id), channel=channel,
                                        revision=revision, evaluation_id=evaluation_id)}
 
 
@@ -381,6 +488,10 @@ def consider_research(package_id: str, evaluation_id: str, registry: ModelRegist
     registry = registry or default_registry()
     with registry._connect() as conn:
         conn.execute("begin immediate")
+        if _v3_only(conn):
+            return {"state": "v3_only"}
+        if direct_policy.configured(conn):
+            return {"state": "direct_only"}
         evidence = _evaluation(conn, package_id, evaluation_id)
         if not all(evidence["checks"][key] for key in CHECKS if key != "independent_oos"):
             return {"state": "invalid_evidence"}
@@ -407,6 +518,10 @@ def activate(package_id: str, *, expected_package_id: str | None, expected_revis
     registry = registry or default_registry()
     with registry._connect() as conn:
         conn.execute("begin immediate")
+        if _v3_only(conn):
+            return {"state": "v3_only"}
+        if direct_policy.configured(conn):
+            return {"state": "direct_only"}
         current = _resolve(conn, "production")
         if (current["package_id"] if current else None, current["revision"] if current else 0) != (expected_package_id, expected_revision):
             return {"state": "incumbent_changed"}
@@ -424,13 +539,21 @@ def activate(package_id: str, *, expected_package_id: str | None, expected_revis
             return {"state": "legacy_evidence_only"}
         if not all(evidence["checks"][key] for key in CHECKS):
             return {"state": "evidence_incomplete", "blockers": [key for key in CHECKS if not evidence["checks"][key]]}
+        if blockers := _policy_blockers(manifest, evidence):
+            return {"state": "evidence_incomplete", "blockers": blockers,
+                    "reason": (evidence.get("comparison", {}).get("promotion_gate") or {}).get("reason") or "新轮晋升证据不足。"}
+        if evidence.get("incumbent_revision", expected_revision) != expected_revision:
+            return {"state": "incumbent_changed"}
         _validate_manifest(manifest)
         if evidence["candidate_net_return"] <= evidence["incumbent_net_return"]:
             return {"state": "not_replaced"}
         retired = conn.execute("select 1 from strategy_events where channel='production' and action='rolled_back' and previous_package_id=? limit 1", (package_id,)).fetchone()
         if retired:
             return {"state": "rolled_back", "reason": "已回滚版本需新建候选并重新评估。"}
-        result = _switch(conn, "production", package_id, current, evaluation_id, "activated", {"comparison_id": evidence["comparison_id"], "policy_version": POLICY})
+        details = {"comparison_id": evidence["comparison_id"], "policy_version": POLICY}
+        if evidence.get("preflight"):
+            details["preflight"] = evidence["preflight"]
+        result = _switch(conn, "production", package_id, current, evaluation_id, "activated", details)
     return _snapshot(registry, result)
 
 
@@ -471,13 +594,92 @@ def _rollback_plan(conn: sqlite3.Connection, current: dict | None, *, verify_all
             "target_package_id": previous_id, "label": previous["label"], "evaluation_id": prior["evaluation_id"]}
 
 
-def rollback(*, expected_package_id: str, expected_revision: int, expected_target_package_id: str,
-             registry: ModelRegistry | None = None) -> dict:
-    """Recheck the displayed current version, revision and restore target in one transaction."""
+def _recovery_identity(conn: sqlite3.Connection) -> dict | None:
+    """Only the alias and matching publication event authorize a recovery target."""
+    if conn.execute("select 1 from sqlite_master where name='strategy_aliases' and type='table'").fetchone() is None:
+        return None
+    alias = conn.execute("select package_id,revision,evaluation_id from strategy_aliases where channel='production'").fetchone()
+    if alias is None:
+        return None
+    event = conn.execute("select package_id,evaluation_id from strategy_events where channel='production' and revision=?",
+                         (alias["revision"],)).fetchall()
+    if len(event) != 1 or any(alias[k] != event[0][k] for k in ("package_id", "evaluation_id")):
+        raise ValueError("生产登记和发布历史不一致，停止回滚。")
+    return dict(alias)
+
+
+def _rollback_origin(conn: sqlite3.Connection, current: dict, target: str) -> dict | None:
+    """Only the activation at this exact revision can authorize its outgoing close."""
+    event = conn.execute("""select details_json from strategy_events where channel='production'
+        and action='activated' and revision=? and package_id=? and evaluation_id=? and previous_package_id=?""",
+        (current["revision"], current["package_id"], current["evaluation_id"], target)).fetchone()
+    if event is None:
+        return None
+    details = json.loads(event["details_json"])
+    proof = details.get("preflight") or {}
+    if (not proof.get("previous_run_id") or not proof.get("day")
+            or proof.get("package_id") != current["package_id"] or proof.get("previous_package_id") != target
+            or proof.get("previous_revision") != current["revision"] - 1
+            or details.get("publication_id") != _publication_id("activated", current["package_id"],
+               current["revision"], current["evaluation_id"], target, proof)):
+        return None
+    return {k: proof[k] for k in ("day", "previous_run_id", "previous_package_id", "previous_revision")}
+
+
+def rollback_origin(current: dict, target: str, registry: ModelRegistry | None = None) -> dict | None:
+    """Allow recovery before the new release's first report, without trusting client data."""
     registry = registry or default_registry()
     with registry._connect() as conn:
+        conn.execute("begin")
+        live = _recovery_identity(conn)
+        if not live or any(live[k] != current[k] for k in ("package_id", "revision")):
+            raise ValueError("生产版本已变化，请刷新后重新核对。")
+        return _rollback_origin(conn, live, target)
+
+
+def recovery_context(registry: ModelRegistry | None = None) -> dict:
+    """Read-only rescue view. A damaged current report cannot hide the verified predecessor."""
+    registry = registry or default_registry()
+    with registry._connect() as conn:
+        conn.execute("begin")
+        if _v3_only(conn):
+            return {"production": _recovery_identity(conn), "rollback": {"allowed": False, "state": "v3_only"},
+                    "warning": "仅允许 V3 专属交接。"}
+        current = _recovery_identity(conn)
+        warning = None
+        if current:
+            try:
+                current["label"] = _resolve(conn, "production")["label"]
+            except (OSError, ValueError, TypeError, KeyError) as error:
+                LOG.warning("Current production evidence unavailable during recovery: %s", error)
+                current["label"] = "当前生产凭证损坏"
+                warning = "当前生产凭证未通过核验，仅允许恢复已核验的上一版。"
+        return {"production": current, "rollback": _rollback_plan(conn, current), "warning": warning}
+
+
+def rollback(*, expected_package_id: str, expected_revision: int, expected_target_package_id: str,
+             registry: ModelRegistry | None = None, preflight: Callable[[str], dict] | None = None) -> dict:
+    """Recheck the displayed current version, revision and restore target in one transaction."""
+    registry = registry or default_registry()
+    details = {"restored_from_revision": expected_revision}
+    if preflight:
+        rescue = recovery_context(registry)
+        current = rescue["production"]
+        if not current or (current["package_id"], current["revision"]) != (expected_package_id, expected_revision):
+            return {"state": "incumbent_changed"}
+        if not rescue["rollback"]["allowed"]:
+            return rescue["rollback"]
+        if rescue["rollback"]["target_package_id"] != expected_target_package_id:
+            return {"state": "rollback_target_changed"}
+        try:
+            details["preflight"] = preflight(expected_target_package_id)
+        except ValueError as error:
+            return {"state": "preflight_pending", "reason": str(error)}
+    with registry._connect() as conn:
         conn.execute("begin immediate")
-        current = _resolve(conn, "production", verify_evidence=False)
+        if _v3_only(conn):
+            return {"allowed": False, "state": "v3_only"}
+        current = _recovery_identity(conn)
         if current is None or (current["package_id"], current["revision"]) != (expected_package_id, expected_revision):
             return {"state": "incumbent_changed"}
         plan = _rollback_plan(conn, current, verify_all=True)
@@ -485,8 +687,20 @@ def rollback(*, expected_package_id: str, expected_revision: int, expected_targe
             return plan
         if plan["target_package_id"] != expected_target_package_id:
             return {"state": "rollback_target_changed"}
+        if preflight:
+            prepared = details["preflight"]
+            if prepared.get("package_id") != expected_target_package_id:
+                return {"state": "rollback_target_changed"}
+            if (prepared.get("previous_package_id"), prepared.get("previous_revision")) != (
+                    expected_package_id, expected_revision):
+                origin = _rollback_origin(conn, current, expected_target_package_id)
+                if not origin or any(prepared.get(k) != v for k, v in origin.items()):
+                    return {"state": "preflight_pending", "reason": "回滚前的生产交接凭证已变化，须重新核验。"}
         result = _switch(conn, "production", expected_target_package_id, current, plan["evaluation_id"],
-                         "rolled_back", {"restored_from_revision": expected_revision})
+                         "rolled_back", details)
+        if direct_policy.configured(conn):
+            direct_policy.rollback(conn, expected_target_package_id, plan["evaluation_id"])
+            result.update(_resolve(conn, "production"))
     return _snapshot(registry, result)
 
 

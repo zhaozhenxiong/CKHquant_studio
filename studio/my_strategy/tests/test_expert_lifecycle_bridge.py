@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -364,10 +365,11 @@ def test_context_isolates_alias_clocks_training_and_effective_promotion(monkeypa
     monkeypatch.setattr(training_snapshot, "load", lambda snapshot_id, *, verify:
                         {"identity": {"end": "2026-12-10" if snapshot_id == "selected" else "2026-12-11"}})
     monkeypatch.setattr(cli, "_market", lambda: {"latest_date": "2026-12-11"})
-    monkeypatch.setattr(bridge, "resolve_package_backtest", lambda name:
-                        {"model_id": name, "round_id": name, "label": name, "end": "2026-12-07"})
-    monkeypatch.setattr(production_backtest_run, "configuration", lambda name:
-                        {"end": "2026-12-11" if name == "dev" else "2026-12-09"})
+    monkeypatch.setattr(bridge, "_verified_archive", lambda manifest: SimpleNamespace(metadata={
+        "model_id": manifest["run_id"], "round_id": manifest["run_id"],
+        "label": manifest["run_id"], "end": "2026-12-07"}))
+    monkeypatch.setattr(production_backtest_run, "archive_configuration", lambda archive:
+                        {"end": "2026-12-11" if archive.metadata["model_id"] == "dev" else "2026-12-09"})
     monkeypatch.setattr(expert_full_rag_confirmation, "calendar_warning", lambda _: "日历不足", raising=False)
     result = bridge.context()
     assert result["training"]["snapshot_date"] == "2026-12-10"
@@ -375,6 +377,8 @@ def test_context_isolates_alias_clocks_training_and_effective_promotion(monkeypa
     assert (result["production"]["model_fit_end"], result["production"]["score_end"]) == ("2026-07-28", "2026-12-09")
     assert (result["research_best"]["model_fit_end"], result["research_best"]["score_end"]) == ("2026-05-13", "2026-12-11")
     assert result["policy"]["configured"] and not result["policy"]["enabled"]
+    assert result["automation"] == dict(enabled=False, training_enabled=False, rag_round_enabled=True,
+                                        promotion_enabled=True)
     assert result["policy"]["required_checks"] == ["cash"] and result["policy"]["calendar_warning"] == "日历不足"
 
 
@@ -432,12 +436,35 @@ def test_archive_coverage_preserves_gap_and_native_replay_is_not_marked_as_new_f
     native = bridge._version_clocks("native", {"legacy_release": {"status": "production_fallback", "as_of": "2026-11-20",
         "model_versions": [{"training_max_label_date": "2026-07-28"}]}})
     assert (native["model_fit_end"], native["score_end"], native["replay_end"]) == ("2026-07-28", "2026-11-20", "2026-12-11")
-    monkeypatch.setattr(bridge, "resolve_package_backtest", lambda _: {
-        "model_id": "archive", "round_id": "round", "end": "2026-12-08", "label": "RAG"})
-    monkeypatch.setattr(production_backtest_run, "configuration", lambda _: {
+    monkeypatch.setattr(bridge, "_verified_archive", lambda _: SimpleNamespace(metadata={
+        "model_id": "archive", "round_id": "round", "end": "2026-12-08", "label": "RAG"}))
+    monkeypatch.setattr(production_backtest_run, "archive_configuration", lambda _: {
         "end": "2026-12-09", "coverage": {"reason": "缺少行情", "next_session": "2026-12-10"}})
     clocks = bridge._version_clocks("rag", {"kind": "expert_full_rag", "run_id": "round"})
     assert clocks["score_end"] == "2026-12-09" and "2026-12-10" in clocks["coverage_reason"]
+
+
+def test_clocks_share_one_verified_archive_per_request_and_reject_changed_evidence(monkeypatch):
+    from my_strategy.research_workbench import production_backtest, production_backtest_run
+
+    calls = []
+    archive = SimpleNamespace(metadata={"model_id": "saved", "round_id": "run", "label": "full",
+                                        "end": "2026-12-11"}, full=True)
+
+    def lookup(model, registry):
+        calls.append(model)
+        return archive
+
+    monkeypatch.setattr(production_backtest, "_pinned", lookup)
+    monkeypatch.setattr(production_backtest_run, "_historical", lambda _: False)
+    monkeypatch.setattr(production_backtest_run, "_recent_results", lambda _: pytest.fail("unnecessary job scan"))
+    manifest = {"kind": "expert_full_rag", "model_ref": "saved", "run_id": "run"}
+    assert bridge._version_clocks("full", manifest)["replay_end"] == "2026-12-11"
+    assert calls == ["saved"]
+    archive.metadata["round_id"] = "other"
+    result = bridge._version_clocks("full", manifest)
+    assert calls == ["saved", "saved"] and "replay_end" not in result
+    assert "轮次" in result["coverage_reason"]
 
 
 def test_completed_training_does_not_hide_running_candidate_optimization(tmp_path, monkeypatch):

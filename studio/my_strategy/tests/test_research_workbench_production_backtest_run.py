@@ -462,7 +462,10 @@ def test_full_rag_extension_uses_immutable_tape_and_continues_account(historical
     monkeypatch.setattr(tail, "trading_sessions", lambda: dates)
     monkeypatch.setattr(tail, "market_end", lambda: "2026-11-30")
     monkeypatch.setattr(tail.latent_api, "RUNS", archive.folder.parent)
-    monkeypatch.setattr(tail.confirmation, "_round", lambda run_id: {})
+    from my_strategy.research_workbench import expert_full_rag_panel as panel
+    monkeypatch.setattr(tail.confirmation, "_round", lambda run_id: {"selected": {"source_run_id": "source"}})
+    monkeypatch.setattr(panel, "source_scope", lambda _: (None, None, None, {"end": "2026-11-25"}))
+    monkeypatch.setattr(tail, "_archived_tape", lambda *_: pytest.fail("post-fold dates must use forecast inputs"))
     base = tail.base_tape(archive)
     forecast_calls = []
 
@@ -537,3 +540,59 @@ def test_saved_results_are_only_completed_and_model_matched(monkeypatch, tmp_pat
     found=configured._recent_results(MODEL)
     assert [item["run_id"] for item in found]==["001"]
     assert found[0]["settings"]["end"]=="2026-12-11"
+
+
+@pytest.mark.parametrize("historical_candidate", [CALENDAR_DATES], indirect=True)
+def test_rotation_configured_accounts_verified_and_archived(historical_candidate, tmp_path, monkeypatch):
+    from my_strategy.research_workbench import production_backtest_visuals as views, market_context
+
+    config = configured.configuration(MODEL)
+    assert config["rebalance"]["available"]
+    options = config["defaults"] | {"model_id": MODEL, "symbols": ["000002.SZ"],
+                                    "rebalance": {"mode": "hybrid", "period": 3, "compare": True, "stress": True}}
+    job = configured.prepare(options)
+    assert configured.prepare(job["settings"]) == job
+    path = configured.run("hybrid-test", **job)
+    monkeypatch.setattr(configured.latent_api, "_run_folder", lambda rid: tmp_path / rid)
+    configured.write_json(path.parents[1]/"status.json", {"status": "completed"})
+    run = views.open_run("hybrid-test")
+    data = run.report["rotation_analysis"]
+    assert {s["id"] for s in run.report["performance"]["series"]} == {
+        "candidate", "fixed", "flexible", "watchlist", "baseline", "benchmark"}
+    assert len(data["accounts"]) == 7
+    for group in run.folds[0]["metrics"].values():
+        assert all(group["verification"].values())
+    assert configured.download("hybrid-test", "confirmation", "fixed_normal", "daily").is_file()
+    query = "mode=archive&run=hybrid-test&account=watchlist&date=" + config["start"]
+    rows = market_context.strategy(query + "&table=candidates")["rows"]
+    assert len(rows) == 1 and rows[0]["rank"] == 2
+    assert market_context.strategy(query + "&table=targets")["rows"][0]["stock"] == "000002.SZ"
+    run.report["settings"]["rebalance"]["period"] = 1
+    configured.write_json(path, run.report)
+    with pytest.raises(ValueError, match="调仓参数"):
+        configured.result("hybrid-test")
+
+
+@pytest.mark.parametrize("rebalance", [None, {"mode": "bad"}, {"mode": "fixed", "period": True},
+                          {"mode": "hybrid", "period": 0}, {"mode": "flexible", "compare": 1},
+                          {"mode": "hybrid", "policy": {"weak_days": 1}},
+                          {"mode": "hybrid", "policy": {"weak_score": .2}},
+                          {"mode": "follow", "version": "stale"}])
+def test_reject_invalid_configured_rotation(historical_candidate, rebalance):
+    with pytest.raises(configured.RouteError):
+        configured.prepare(configured.configuration(MODEL)["defaults"] | {"model_id": MODEL, "rebalance": rebalance})
+
+
+def test_rotation_follows_only_at_submission(historical_candidate, monkeypatch):
+    from my_strategy.research_workbench import rotation_control
+
+    policy = {"version": "frozen", "period": 12, "policy": {"limit": 1}}
+    monkeypatch.setattr(rotation_control, "effective_policy", lambda *_: policy)
+    body = configured.configuration(MODEL)["defaults"] | {"model_id": MODEL, "rebalance": {"mode": "follow"}}
+    job = configured.prepare(body)
+    assert job["settings"]["rebalance"]["applied"] == "hybrid"
+    monkeypatch.setattr(rotation_control, "effective_policy", lambda *_: {})
+    result = configured.latent_api._read(configured.run("follow", **job))
+    assert result["settings"]["rebalance"]["version"] == "frozen"
+    assert result["settings"]["rebalance"]["policy"]["limit"] == 1
+    assert configured.prepare(body)["settings"]["rebalance"]["applied"] == "fixed"

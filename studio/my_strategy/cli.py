@@ -53,6 +53,14 @@ SCRIPT_COMMANDS = {
 }
 
 
+def require_legacy_command() -> None:
+    """Fail closed when a legacy writer or worker is invoked outside this CLI."""
+    from my_strategy.research_workbench import v3_runtime
+
+    if v3_runtime.enabled():
+        raise SystemExit("V3 已接管，旧版研究、训练、选优及更新入口已停用。")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="KHQuant unified CLI")
     parser.add_argument("command", choices=sorted(SCRIPT_COMMANDS))
@@ -62,7 +70,21 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     ns = build_parser().parse_args(argv)
-    command = [sys.executable, *SCRIPT_COMMANDS[ns.command], *ns.args]
+    entry = SCRIPT_COMMANDS[ns.command]
+    if ns.command not in {"doctor", "verify-db", "research-workbench", "package", "maintenance"}:
+        if not __package__ and str(PROJECT_ROOT) not in sys.path:
+            sys.path.insert(0, str(PROJECT_ROOT))
+        from my_strategy.research_workbench import v3_runtime
+
+        if v3_runtime.enabled():
+            if ns.command != "update-data":
+                print("V3 已接管，请使用 V3 工作台的原生训练、评分和回放入口。", file=sys.stderr)
+                return 2
+            if not v3_runtime.settings()["market"]:
+                print("V3 行情更新已暂停，禁止补采和核验。", file=sys.stderr)
+                return 2
+            entry = ["-B", "-m", "my_strategy.research_workbench.market_update"]
+    command = [sys.executable, *entry, *ns.args]
     completed = subprocess.run(command, cwd=PROJECT_ROOT)
     return int(completed.returncode)
 

@@ -100,6 +100,7 @@
   };
 
   function readTheme() {
+    if (document.documentElement.dataset.theme === "dark") return "dark";
     try {
       const saved = JSON.parse(window.localStorage.getItem(themeKey));
       return saved === "dark" ? "dark" : "light";
@@ -1816,6 +1817,10 @@
     loadOverview({ preserveSelection: preserve });
   });
 
+  document.addEventListener("khquant:theme", event => {
+    local.theme = event.detail;
+    applyTheme();
+  });
   themeButton.addEventListener("click", () => {
     local.theme = local.theme === "dark" ? "light" : "dark";
     try { window.localStorage.setItem(themeKey, JSON.stringify(local.theme)); } catch { /* Theme persistence is optional. */ }

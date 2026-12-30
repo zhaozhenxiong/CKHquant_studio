@@ -5,7 +5,6 @@ import argparse
 from functools import lru_cache
 import logging
 from pathlib import Path
-import re
 import sqlite3
 from urllib.parse import parse_qs
 
@@ -157,7 +156,40 @@ def _project(folder: Path, runs: dict, reports: dict, record: dict) -> tuple[dic
     return market, {p.name: expert_replay._sha(p) for p in (path, evidence)}
 
 
-def publish(round_id: str, **runs: str) -> str:
+def _archived_oof(archive, record: dict, end: str) -> list[dict]:
+    """Only an already disclosed OOF tape can bridge rehearsal and frozen expert cutoffs."""
+    from . import full_rag_replay_tail as tape
+
+    chunks = tape.pin(archive, end)
+    if not chunks or chunks[-1]["dates"][-1] != end:
+        raise ValueError("封存续接区间与第三折末日不一致。")
+    receipt = rounds.selected_source(record)
+    for item in chunks:
+        _, info = tape._manifest(archive, item)
+        sources = info["sources"]
+        if sources.get("replay_origin") != "archived_oof" or sources.get("source_receipt") != receipt:
+            raise ValueError("冻结评分仅可采用本轮已核验的原始样本外预测。")
+    return chunks
+
+
+def _bind_frozen_end(data: dict, record: dict) -> None:
+    """Keep the historical account period unchanged when scores include the seal session."""
+    from . import expert_full_rag_panel as panel, production_backtest
+
+    scope = panel.source_scope(data["source_run_id"])[3]
+    end = scope["end"]
+    history = data["stability"]["end"]
+    if scope["source_sha256"] != record["standard"]["source_sha256"] or not history <= end <= data["as_of"]:
+        raise ValueError("复验区间与本轮冻结训练来源不符。")
+    if end > history:
+        archive = production_backtest._pinned(data["model_id"], None)
+        if (archive.metadata["round_id"] != data["round_id"] or archive.metadata["end"] != history
+                or archive.report["frozen_selection_sha256"] != record["selection_sha256"]):
+            raise ValueError("样本外续接归档与当前研究轮次不符。")
+        data.update(frozen_end=end, frozen_replay=_archived_oof(archive, record, end))
+
+
+def publish(round_id: str, *, stage: Path | None = None, **runs: str) -> str:
     """Project complete, compatible runs only. Never select a production or confirmation model."""
     record = rounds.load(round_id)
     reports, hashes = {}, {}
@@ -188,30 +220,37 @@ def publish(round_id: str, **runs: str) -> str:
                 "rag": {k: reports["cases"][k] for k in ("coverage", "neighbors", "win_rate", "median_return", "horizons")},
                 "notes": ["固定融合与组合网格沿用原专家。连续专家、置信度和市场状态使用滚动训练分数。",
                           "市场为开发窗末日研究截面，平均权重按当日可评分股票计算，和正式选股分开展示。"]}
+        if "trend_policy" in reports["fusion"]:
+            data["trend_policy"] = reports["fusion"]["trend_policy"]
+            data["notes"].insert(0, "趋势子模型由本轮开发期五组对照选定，使用已成熟的历史标签评估。")
         if "joint" in reports:
             data["notes"].insert(0, "新多模态保留原 KNN，按 68/32 融合滚动多模态，再叠加标示的 RAG 比例。P0 为原组合，P1 至 P8 对应同编号组合。")
         if market["date"] != data["end"]:
             raise ValueError("研究行情和开发收益截止不一致。")
+        _bind_frozen_end(data, record)
         write_json(ctx.run_dir() / REPORT, data)
         pointer = {"schema": SCHEMA, "run_id": ctx.run_id, "status": "completed", "files": files,
                    "round_id": round_id, "end": data["end"], "report_sha256": expert_replay._sha(ctx.run_dir() / REPORT)}
-        CURRENT.parent.mkdir(parents=True, exist_ok=True)
-        with _lock(CURRENT.with_suffix(".lock")):
-            previous = latent_api._read(CURRENT)
+        pointer_path = CURRENT if stage is None else stage / CURRENT.name
+        pointer_path.parent.mkdir(parents=True, exist_ok=True)
+        with _lock(pointer_path.with_suffix(".lock")):
+            previous = latent_api._read(pointer_path)
             if "joint" in reports and previous.get("run_id") != reports["joint"]["settings"]["center_id"]:
                 raise ValueError("研究中心已切换版本，请重新核验联合对照。")
             if (previous.get("end", "") > data["end"]
                     or (previous.get("end") == data["end"] and previous.get("round_id", "") > round_id)):
                 raise ValueError("拒绝用旧窗口替换更新的研究结果。")
             write_json(ctx.run_dir() / "status.json", pointer)
-            write_json(CURRENT, pointer)
+            write_json(pointer_path, pointer)
     except Exception as exc:
         write_json(ctx.run_dir() / "status.json", {"status": "failed", "message": str(exc)})
         raise
     return ctx.run_id
 
 
-@lru_cache(maxsize=12)
+# A V2 quarter may reference one verified receipt and price file per session.
+# Retain the small digests across focus changes, never the file contents.
+@lru_cache(maxsize=256)
 def _digest(path: Path, size: int, modified: int, created: int) -> str:
     return expert_replay._sha(path)
 
@@ -252,33 +291,6 @@ def _structure(symbol: str, date: str) -> list[dict]:
     return [{"label": "当日结构复算（当前索引，仅作解释）", "value": case["summary"] if case else "暂无对应证据"}]
 
 
-def _stock(root: Path, data: dict, files: dict, symbol: str, date: str) -> dict:
-    path = _verified(root, "signals/stocks.parquet", files["stocks.parquet"])
-    frame = pd.read_parquet(path, filters=[("stock", "=", symbol)]).sort_values("date")
-    frame = frame.loc[frame.date.dt.strftime("%Y-%m-%d").le(min(date, data["end"]))]
-    if frame.empty:
-        return {"status": "unavailable", "message": "所选日期之前没有这只股票的研究评分。"}
-    last = frame.iloc[-1]
-    day = last.date.date().isoformat()
-    labels = _verified(root, "signals/labels.parquet", files["labels.parquet"])
-    examples = _examples(labels, last.rag_case_ids, day)
-    reason = "双倍成本下当日有调仓决策记录。" if pd.notna(last.target_weight) else "当日无该股的调仓目标记录。"
-    if pd.isna(last.rag_rank):
-        reason += "当日无合格案例，RAG 权重为零。"
-    fields = {"score": "regime", "knn_rank": "knn_v2", "multimodal_rank": "multi_v2",
-              "mean_similarity": "rag_mean_similarity"}
-    for key in ("knn_neighbors", "knn_distance", "knn_confidence", "multi_confidence", "trend", "rag_rank", "rag_q50"):
-        fields[key] = key
-    for key in ("knn_weight", "multi_weight", "rag_weight", "trend_weight"):
-        fields[key] = "regime_" + key
-    stock = {key: float(last[col]) if np.isfinite(last[col]) else None for key, col in fields.items()}
-    stock.update(stock=symbol, date=day, regime=last.state, rank=int(last["rank"]), top_n=data["top_n"],
-                 selected=bool(last["rank"] <= data["top_n"]), target=bool(last.target_weight > 0), reason=reason,
-                 history=[{"date": r.date.date().isoformat(), "score": float(r.regime)}
-                          for r in frame.tail(60).itertuples()], cases=examples, structure=_structure(symbol, day))
-    return {"status": "ready", "stock": stock, **{k: data[k] for k in ("run_id", "source_run_id", "model_id")}}
-
-
 def _ledger(data: dict, params: dict) -> dict:
     if data["run_id"] != params["run"][0]:
         return {"status": "unavailable", "message": "研究版本已更新，请刷新后再查看成交。"}
@@ -299,18 +311,30 @@ def _ledger(data: dict, params: dict) -> dict:
 
 
 def read_view(query: str = "") -> dict:
-    """Only expose complete, verified research. Dates cap the requested symbol's visible history."""
-    params = parse_qs(query, keep_blank_values=True)
+    """Read verified research. Stock history can also use an independently bound replay."""
     try:
+        params = parse_qs(query, keep_blank_values=True, max_num_fields=12)
+        if any(len(v) != 1 or not v[0] for v in params.values()):
+            raise ValueError("查询字段不能重复或为空。")
         ledger = set(params) == {"run", "mode", "cost"}
-        if (any(len(v) != 1 or not v[0] for v in params.values()) or
-                (not ledger and params and (set(params) - {"symbol", "date"}
-                 or not re.fullmatch(r"[0-9]{6}\.(?:SH|SZ|BJ)", params.get("symbol", [""])[0])))):
-            raise ValueError("研究查询需要有效的股票代码。")
-        day = expert_replay._day(params["date"][0]) if "date" in params else None
+        market = "market_date" in params
+        if market:
+            from . import v2_market
+
+            day = expert_replay._day(params["market_date"][0])
+            industry = params.get("industry", [None])[0]
+            if set(params) - {"market_date", "industry"} or (
+                    industry and industry != "unknown" and industry not in v2_market.CAPCO_INDUSTRY_NAMES):
+                raise ValueError("市场研究查询字段或行业代码无效。")
+        elif params and not ledger:
+            from . import stock_score_history
+
+            options = stock_score_history.parse({key: values[0] for key, values in params.items()})
     except ValueError as exc:
-        raise latent_api.RouteError(400, "invalid_research_request", "请核对股票代码和日期。") from exc
+        raise latent_api.RouteError(400, "invalid_research_request", str(exc)) from exc
     try:
+        if params and not ledger and not market and options["source"] != "v2":
+            return stock_score_history.read(options)
         pointer = latent_api._read(CURRENT)
         if not pointer:
             return {"status": "unavailable", "message": "尚无完整研究归档。"}
@@ -323,13 +347,15 @@ def read_view(query: str = "") -> dict:
             raise ValueError("研究报告身份不一致。")
         if ledger:
             return _ledger(data, params)
+        if market:
+            return v2_market.read(day, industry, (root, data, pointer["files"]))
         if params:
-            return _stock(root, data, pointer["files"], params["symbol"][0], day or data["end"])
+            return stock_score_history.read(options, view=(root, data, pointer["files"]))
         queue = latent_api._read(CURRENT.with_name("queue.json"))
         if queue.get("request", {}).get("round_id") not in (None, data["round_id"]):
             data["refresh"] = {"state": queue.get("state"), "stage": queue.get("stage")}
         return data
-    except (ValueError, OSError, TypeError, KeyError, latent_api.RouteError):
+    except (ValueError, OSError, TypeError, KeyError, sqlite3.Error, latent_api.RouteError):
         LOG.warning("研究归档核验失败", exc_info=True)
         return {"status": "unavailable", "message": "研究归档暂不可核验，请检查数据和版本。"}
 
@@ -338,4 +364,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ("round-id", "experts", "cases", "ablation", "fusion", "stability", "grid"):
         parser.add_argument("--" + option, required=True)
-    publish(**vars(parser.parse_args()))
+    args = parser.parse_args()
+    from my_strategy.cli import require_legacy_command
+
+    require_legacy_command()
+    publish(**vars(args))

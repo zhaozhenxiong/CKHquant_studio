@@ -1,12 +1,13 @@
 """Start a KHQuant workbench using a local warehouse or a disposable demo."""
 
 import argparse
-from contextlib import closing
-from datetime import date, timedelta
+import math
 import os
-from pathlib import Path
 import sqlite3
 import sys
+from contextlib import closing
+from datetime import date, timedelta
+from pathlib import Path
 from tempfile import TemporaryDirectory
 
 
@@ -50,7 +51,7 @@ def _sample() -> None:
     with closing(sqlite3.connect(raw)) as db, db:
         init_warehouse(db)
         for n in range(8):
-            stock = "002436.SZ" if n == 0 else f"600{n:03d}.SH"
+            stock = f"990{n:03d}.SZ"
             db.execute("""INSERT INTO securities
                 (stock,exchange,name,first_date,last_date,raw_rows,source_file,imported_at)
                 VALUES (?,?,?,?,?,?,?,?)""",
@@ -58,7 +59,7 @@ def _sample() -> None:
             rows = []
             prev = 10.0 + n
             for i, day in enumerate(sessions):
-                close = round(10 + n + (i * (n + 1) % 29) / 100, 2)
+                close = round(10 + n + 0.002*i + 0.94*math.sin(i / 8 + n) + 0.27*math.cos(i / 3 - n), 2)
                 prices = (prev, max(prev, close) + 0.05, min(prev, close) - 0.05, close)
                 rows.append((stock, day, *prices, *prices, 100000, 100000 * close, 1.0,
                              (close / prev - 1) * 100, "synthetic", "synthetic", 1, stamp))
@@ -70,6 +71,11 @@ def _sample() -> None:
 
 
 def _serve(port: int, preview: bool) -> int:
+    if os.environ.get("KHQUANT_STUDIO_DEMO") == "1":
+        from khquant_studio_demo import serve
+
+        return serve(port)
+
     from my_strategy.model_registry.registry import DEFAULT_REGISTRY_PATH, ModelRegistry
     from my_strategy.research_workbench import cli
 
@@ -85,7 +91,7 @@ def _serve(port: int, preview: bool) -> int:
 def main() -> int:
     """Configure all data paths before importing the research application."""
     parser = argparse.ArgumentParser(description="KHQuant Studio · 本地量化研究工作台")
-    parser.add_argument("--version", action="version", version="KHQuant Studio 2.0.0")
+    parser.add_argument("--version", action="version", version="KHQuant Studio 3.0.0")
     commands = parser.add_subparsers(dest="command", required=True)
     demo = commands.add_parser("demo", help="使用临时合成数据，只读预览")
     demo.add_argument("--port", default=8126, type=int)
@@ -96,6 +102,8 @@ def main() -> int:
     if not 1 <= args.port <= 65535:
         parser.error("端口必须在 1 到 65535 之间。")
     if args.command == "demo":
+        if args.port == 8124:
+            parser.error("8124 为常规服务端口，请选择其他演示端口。")
         with TemporaryDirectory(prefix="khquant-demo-") as directory:
             _configure(Path(directory), demo=True)
             _sample()

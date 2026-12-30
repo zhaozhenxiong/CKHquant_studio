@@ -18,6 +18,37 @@ from my_strategy.data_manager.updater import DailyUpdater
 from my_strategy.research_workbench import data_update, market_update
 
 
+@pytest.mark.parametrize("locked_attempts", [1, 6])
+def test_market_receipt_survives_windows_reader_lock(tmp_path, monkeypatch, locked_attempts):
+    from my_strategy.research_workbench import runner
+
+    path = tmp_path / "market.json"
+    data_update._write_result(path, {"phase": "validation"})
+    previous = path.read_bytes()
+    publish = Path.replace
+    attempts = []
+
+    def replace(temp, destination):
+        assert path.read_bytes() == previous
+        attempts.append(temp)
+        if len(attempts) <= locked_attempts:
+            error = PermissionError("receipt open for reading")
+            error.winerror = 5
+            raise error
+        return publish(temp, destination)
+
+    monkeypatch.setattr(Path, "replace", replace)
+    monkeypatch.setattr(runner, "sleep", lambda _: None)
+    if locked_attempts == 6:
+        with pytest.raises(PermissionError):
+            data_update._write_result(path, {"phase": "raw_ready"})
+        assert path.read_bytes() == previous and len(attempts) == 6
+    else:
+        data_update._write_result(path, {"phase": "raw_ready"})
+        assert json.loads(path.read_text(encoding="utf-8"))["phase"] == "raw_ready" and len(attempts) == 2
+    assert list(tmp_path.iterdir()) == [path]
+
+
 def _calendar(path: Path):
     path.write_text(
         "date,is_trading_day\n"
@@ -109,7 +140,7 @@ def test_validate_target_checks_ohlc_and_duplicate_keys():
     connection.close()
 
 
-def _run_worker(tmp_path, monkeypatch, report, after, validation=None):
+def _run_worker(tmp_path, monkeypatch, report, after, validation=None, staged_skips=None):
     markets = iter(({"latest_date": "2026-11-20", "data_start": "2020-01-01", "total_stocks": 2, "latest_stocks": 2}, after))
     monkeypatch.setattr(data_update, "_connection", lambda: SimpleNamespace(close=lambda: None))
     monkeypatch.setattr(data_update, "_market", lambda _connection: next(markets))
@@ -125,6 +156,8 @@ def _run_worker(tmp_path, monkeypatch, report, after, validation=None):
 
         def update_pool(self, *, mode, end_date, progress):
             calls.append(("update", mode, end_date))
+            if staged_skips:
+                assert set(staged_skips) <= self.confirmed_nontrading.keys()
             for index, row in enumerate(report.to_dict("records"), 1):
                 progress(index, len(report), row)
             return report
@@ -147,11 +180,28 @@ def _run_worker(tmp_path, monkeypatch, report, after, validation=None):
 
     monkeypatch.setattr(data_update, "get_data_access", lambda: Access())
     result_path = tmp_path / "update.result.json"
-    result = data_update.run_update("update-fixture", "2026-11-23", result_path)
+    result = data_update.run_update("update-fixture", "2026-11-23", result_path, staged_skips=staged_skips)
     assert json.loads(result_path.read_text(encoding="utf-8"))["job_id"] == "update-fixture"
     assert ("update", "db", "2026-11-23") in calls
     assert ("record", "update-fixture", "2026-11-23") in calls
     return result
+
+
+def test_skipped_downloads_remain_unpublished_and_raw_failures_identify_the_source(tmp_path, monkeypatch):
+    monkeypatch.setattr(data_update, "_confirmed_nontrading", lambda _: {})
+    report = pd.DataFrame([
+        {"code": "000001.SZ", "status": "success", "last_date": "2026-11-23", "source": "local_cache"},
+        {"code": "000002.SZ", "status": "skipped", "last_date": "2026-11-20", "source": "verified_nontrading"},
+    ])
+    after = {"latest_date": "2026-11-23", "total_stocks": 2, "latest_stocks": 1}
+    result = _run_worker(tmp_path, monkeypatch, report, after, staged_skips={"000002.SZ": "暂存"})
+    assert report.loc[1, "source"] == "staged_nontrading"
+    assert result["status"] == "partial"
+    assert result["summary"]["verified_no_trade"] == 0 and result["summary"]["staged_no_trade"] == 1
+    report.loc[1, ["status", "error_msg"]] = ["failed", "tencent: Read timed out | fallback: empty"]
+    result = _run_worker(tmp_path, monkeypatch, report, after)
+    assert result["download_errors"] == {"000002.SZ": "腾讯请求超时"}
+    assert data_update._failure_reason("tencent: 5 秒内未返回 | akshare: empty") == "腾讯请求超时"
 
 
 def test_worker_distinguishes_complete_partial_and_failed(tmp_path, monkeypatch):

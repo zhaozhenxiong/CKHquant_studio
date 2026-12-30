@@ -11,6 +11,25 @@ WEB = Path(__file__).parents[1] / "research_workbench" / "web"
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node is required for the frontend contract")
+def test_daily_score_cells_distinguish_missing_flat_and_direction():
+    script = r"""
+const fs = require("fs"),assert = require("assert/strict");
+const src = fs.readFileSync(process.argv[1]+"/market-page.js","utf8");
+const cell = new Function("h","num","count","decimals",src.slice(src.indexOf("  function cell("),
+    src.indexOf("  function renderTableScope"))+"return cell")(String,x=>x==null?NaN:Number(x),String,(n,d)=>n.toFixed(d));
+assert.equal(cell(0,{key:"rank_change"},{}),"持平");
+assert.equal(cell(0,{key:"score_change"},{}),"0.0000");
+assert.match(cell(null,{key:"rank_change"},{comparison_reason:"前日无有效评分"}), /前日无有效评分/);
+assert.match(cell(994,{key:"rank_change"},{}), /up.*↑994/);
+assert.match(cell(-10,{key:"rank_change"},{}), /down.*↓10/);
+assert.match(cell(.3846453,{key:"score_change"},{}), /up.*\+0.3846/);
+assert.match(cell("正常融合",{key:"score_label"},{score_status:"normal",effective_rag_weight_pct:5}), /正常融合 · RAG 5%/);
+assert.match(cell("窗口 48\/60 日",{key:"score_label"},{score_status:"fallback"}), /48\/60/);
+"""
+    subprocess.run(["node", "-e", script, str(WEB)], check=True)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node is required for the frontend contract")
 def test_single_replay_checks_expert_package_but_excludes_rag_market_origin():
     script = r"""
 const fs = require("fs"), assert = require("assert/strict");
@@ -48,25 +67,36 @@ let callback, request;
 const form = {addEventListener:(_,f)=>callback=f, reportValidity:()=>true};
 const local = {ragConfig:{model_id:"8".repeat(16),package_id:"d".repeat(64),lifecycle_revision:2},
     selection:"research_best",request:1};
-const ctx = {form,local,submit:{disabled:false},
+const ctx = {form,local,adaptiveRoute:()=>local.selection==="adaptive",submit:{disabled:false},excludedRag:[{symbol:"999999.SZ"}],
+    readRotation:()=>({mode:"follow",version:"pinned-policy",compare:false,stress:false}),
     FormData:class{get(k){return ({start:"2026-03-02",end:"2026-12-11",cost:"normal"})[k]||""}},
     watchlist:new Map(),controls(){},renderProgress(){},feedback:{},requestOptions:x=>x,
     api:async (url,body)=>{request=body;throw new Error("offline")}};
 new Function(...Object.keys(ctx),code)(...Object.values(ctx));
 (async()=>{
   await callback({preventDefault(){}});
+  assert.equal(request,undefined);
+  assert.match(ctx.feedback.textContent,/未提交全池回测/);
+  ctx.excludedRag.length=0;
+  await callback({preventDefault(){}});
   assert.equal(request.package_id,local.ragConfig.package_id);
   assert.equal(request.selection,"research_best");
+  assert.deepEqual(request.rebalance,ctx.readRotation());
   assert.equal(request.lifecycle_revision,2);
+  local.selection="adaptive";
+  request=undefined;
+  await callback({preventDefault(){}});
+  assert.equal(request,undefined);
   local.selection="pinned";
   await callback({preventDefault(){}});
   assert.equal(request.package_id,local.ragConfig.package_id);
   assert(!("lifecycle_revision" in request));
   const input = k=>({value:({cost:"normal", start:"2026-03-02", end:"2026-12-11"})[k] || "1"});
-  const match = new Function("local","watchlist","arr","input",
+  const match = new Function("local","watchlist","arr","input","readRotation",
     src.slice(src.indexOf("  function currentRagSettings"),src.indexOf("  function renderReportBinding"))
-      + "return [currentRagSettings(),matchesRagSettings]")(local,ctx.watchlist,x=>x,input);
+      + "return [currentRagSettings(),matchesRagSettings]")(local,ctx.watchlist,x=>x,input,ctx.readRotation);
   assert(match[1](match[0]));
+  assert(!match[1]({...match[0],rebalance:{...match[0].rebalance,version:"other"}}));
   delete match[0].package_id;
   assert(!match[1](match[0]));
 })().catch(error=>{console.error(error); process.exitCode=1});
@@ -105,13 +135,15 @@ publish('candidate');
 assert.equal(first.events.length, 1, 're-rendering the same result does not trigger repeated updates');
 const market = fs.readFileSync(root + '/market-page.js', 'utf8');
 const request = market.slice(market.indexOf('  function requestParams()'), market.indexOf('  function money('));
-function query(hash, mode) {
- return new Function('window','route','mode', request + ';return requestParams();')(first.context.window, () => new URLSearchParams(hash), () => mode);
+function query(hash, mode, tab=first) {
+ return new Function('window','route','mode', request + ';return requestParams();')(tab.context.window, () => new URLSearchParams(hash), () => mode);
 }
+assert.equal(query('industry=A01', 'latest', second).get('selection'), 'production', 'a clean tab must use the daily production ledger');
 let params = query('', 'latest');
 assert.equal(params.get('selection'), 'research_best');
 assert.equal(params.get('model_id'), null, 'an alias-following result must resolve the current alias on every refresh');
-assert.equal(params.get('cost'), 'double');
+assert.equal(params.get('cost'), null);
+assert.equal(params.get('account'), null);
 location.hash = '#backtest?rag_model=bbbbbbbbbbbbbbbb';
 local.displayedRag.model_id = 'bbbbbbbbbbbbbbbb';
 publish('baseline');
@@ -135,8 +167,20 @@ assert.equal(first.selection.read().run, 'completed-run', 'unexecuted edits must
 params = query('selection=production', 'latest');
 assert.equal(params.get('selection'), 'production');
 assert.equal(params.get('run'), null);
+params = query('selection=production&cost=double&account=candidate&fold=x&package_id=old', 'latest');
+assert.deepEqual(Object.fromEntries(params), {mode:'latest',selection:'production'});
+params = query('run=report-ledger&report_run=close-1&report_account=production&date=2026-12-21', 'archive');
+assert.equal(params.get('run'), 'report-ledger');
+assert.equal(params.get('close_run'), 'close-1');
+assert.equal(params.get('selection'), 'production');
+const context = {query:'mode=archive&run=report-ledger&model_id=old&fold=f1',context:{date:'2026-12-21',strategy:{
+  source_type:'run',run_id:'report-ledger',close_run:'close-1',package_id:'production-package',account:'baseline',selection:'production',cost:'normal'
+}}};
+const detail = market.slice(market.indexOf('  function detailParams()'),market.indexOf('  function signed('));
+params = new Function('local',detail+';return detailParams();')(context);
+assert.deepEqual(Object.fromEntries(params), {mode:'archive',date:'2026-12-21',close_run:'close-1',package_id:'production-package',account:'baseline',selection:'production',cost:'normal'});
 """
-    subprocess.run([shutil.which("node"), "-e", script, str(WEB)], check=True, capture_output=True, text=True)
+    subprocess.run([shutil.which("node"), "-e", script, str(WEB)], check=True)
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node is required for the frontend contract")
@@ -179,6 +223,17 @@ async function resolve(href) {
  assert.equal(new URLSearchParams(links[1].href.split('?')[1]).get('rag_run'),'configured-rag-run');
  assert.equal(new URLSearchParams(links[1].href.split('?')[1]).get('run'),null);
  assert.equal(links[0].href,'#market?mode=archive&model_id=aaaaaaaaaaaaaaaa');
+ Object.assign(context.context.strategy,{close_run:'daily-report',date:'2026-12-07',package_id:'role-package',
+   ledger_package_id:'native-package',ledger_model_id:'native-model',account:'baseline'});
+ params=new URLSearchParams(link('600000.SH').split('?')[1]);
+ assert.equal(params.get('market_run'),'configured-rag-run');
+ assert.equal(params.get('market_date'),'2026-12-07');
+ assert.equal(params.get('market_account'),'baseline');
+ assert.equal(params.get('market_cost'),'double');
+ assert.equal(params.get('package_id'),'native-package');
+ assert.equal(params.get('market_model'),'native-model');
+ delete context.context.strategy.ledger_package_id;
+ assert.equal(new URLSearchParams(link('600000.SH').split('?')[1]).has('package_id'),false);
 })().catch(error=>{console.error(error);process.exitCode=1;});
 """
     subprocess.run([shutil.which("node"), "-e", script, str(WEB)], check=True, capture_output=True, text=True)
@@ -204,9 +259,13 @@ const load=new Function('local','detailParams','$','api','current','empty','arr'
  answer({status:'available',rows:[],columns:[],pagination:{page:1,pages:1,total:0}});await pending;
  const chartSource=market.slice(market.indexOf('  async function loadIndustry('),market.indexOf('  function stockLink('));
  let destroyed=false;
- const chart=new Function('local','renderIndustries','change','detailParams','$','empty','destroyChart','arr','api','current','renderChart','show',chartSource+';return loadIndustry;')(
+ const events=[];
+ const chart=new Function('window','CustomEvent','local','renderIndustries','change','detailParams','$','empty','destroyChart','arr','api','current','renderChart','show',chartSource+';return loadIndustry;')(
+ {dispatchEvent:e=>events.push(e)}, class {constructor(name,{detail}) {this.name=name;this.detail=detail;}},
  local,()=>{},()=>{},()=>new URLSearchParams(),$,empty,()=>{destroyed=true;},x=>Array.isArray(x)?x:[],api,()=>true,()=>{},()=>{});
  const waiting=chart('I65');
+ assert.equal(events[0].name,'khquant:market-context');
+ assert.equal(events[0].detail.date,'2026-12-11'); assert.equal(events[0].detail.industry,'I65');
  assert.equal(destroyed,true);assert.equal(local.industryPayload,null);
  assert.equal($('#market-live-chart').innerHTML,'正在读取行业走势');
  assert.equal($('#market-live-chart-title').textContent,'软件');
@@ -251,3 +310,78 @@ const poll=new Function('local','visible','requestParams','current','api','sched
 })().catch(error=>{console.error(error);process.exitCode=1;});
 """
     subprocess.run([shutil.which("node"), "-e", script, str(WEB)], check=True, capture_output=True, text=True)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node is required for the frontend contract")
+def test_market_daily_tabs_and_error_recovery():
+    """Drive the real market IIFE with isolated DOM nodes and read-only API responses."""
+    script = r"""
+const fs=require('fs'), assert=require('assert/strict'), root=process.argv[1];
+const market=fs.readFileSync(root+'/market-page.js','utf8');
+const app=fs.readFileSync(root+'/app.js','utf8');
+const nodes=new Map(), storage=new Map(), calls=[];
+const location={hash:'#market?industry=A01'};
+const history={replaceState:(_,unused,hash)=>location.hash=hash};
+const sessionStorage={getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)};
+function $(id){
+ if(!nodes.has(id))nodes.set(id,{dataset:{},value:'',hidden:false,addEventListener(name,cb){this[name]=cb;},
+   querySelector:$,querySelectorAll:()=>[],setAttribute(){},removeAttribute(){},closest(){return this;},
+   replaceChildren(){},append(){},focus(){},scrollIntoView(){}});
+ return nodes.get(id);
+}
+const document={querySelector:$,createElement:()=>({}),documentElement:{dataset:{}},addEventListener(){}};
+const window={addEventListener(name,cb){this[name]=cb;},dispatchEvent(){}};
+let failure=0;
+const api=async path=>{
+ const [url,qs]=path.split('?'), q=Object.fromEntries(new URLSearchParams(qs)), date=q.date||'2026-12-21';
+ calls.push({url,q});
+ if(failure) { const status=failure;failure=0;throw Object.assign(new Error('offline'),{status}); }
+ if(url.endsWith('/context'))return {mode:q.mode,selection:q.selection,date,dates:['2026-12-14','2026-12-18','2026-12-21'],
+   context_revision:'revision',market:{date,industry_date:date,industries:[{industry:'A01',label:'Agriculture'}]},
+   strategy:{run_id:'ledger',close_run:'daily',account:'baseline',cost:'normal',selection:q.selection,
+     date,ledger_end:'2026-12-21',signal_date:date,score_count:123,summary:{positions:0},synced:true,
+     historical:date==='2026-12-14',archived_close:date==='2026-12-18',
+     plan:date==='2026-12-14'?null:{status:'hold',signal_date:date},backtest_url:'#backtest?rag_run=ledger'}};
+ return {rows:[],columns:[],pagination:{page:1,pages:3,total:60}};
+};
+const last=name=>calls.filter(c=>c.url.endsWith('/'+name)).at(-1).q;
+const tick=()=>new Promise(resolve=>setImmediate(resolve));
+const click=dataset=>$('#page-market').click({target:{closest:()=>({dataset})}});
+const globals={window,document,location,history,sessionStorage,CustomEvent:class{},setTimeout(){},mockApi:api};
+const boot=app.slice(0,app.indexOf('document.addEventListener("click"'))+'\napi=mockApi;\n';
+new Function(...Object.keys(globals),boot+market)(...Object.values(globals));
+(async()=>{
+ await tick();
+ assert.equal(last('context').selection,'production');
+ assert.equal(last('strategy').close_run,'daily');
+ assert.equal(last('strategy').run,undefined);
+ assert.equal($('#market-portfolio-link').href,'#portfolio?account=production&run=daily');
+ click({marketFilter:'industry'});await tick();assert.equal(last('strategy').industry,'A01');
+ click({marketPage:'next'});await tick();assert.equal(last('strategy').page,'2');
+ for (const table of ['positions','plan','targets','orders','trades','candidates']) {
+   click({marketTable:table});await tick();
+   const q=last('strategy');
+   assert.equal(q.table,table);assert.equal(q.page,'1');
+   assert.equal(q.industry,table==='candidates'?'A01':undefined);
+ }
+ $('#market-day-prev').click();await tick();
+ assert.doesNotMatch($('#market-freshness').innerHTML,/2026-12-21/,'do not use ledger_end for historical valuation');
+ assert.match($('#market-source').textContent,/历史日报/);
+ click({marketJump:'plan'});await tick();assert.equal(last('strategy').table,'plan');
+ $('#market-day-prev').click();await tick();
+ assert.equal(last('strategy').date,'2026-12-14');
+ assert.equal(last('strategy').table,'candidates','no subsequent plan on a replayed historical day');
+ $('#market-follow-latest').click();await tick();assert.equal(last('context').date,undefined);
+ failure=503;$('#refresh').click();await tick();
+ assert.equal($('#page-market').dataset.switchingSource,undefined);
+ assert.equal($('#page-market').dataset.marketError,'true');assert.equal($('#market-retry').hidden,false);
+ $('#market-retry').click();await tick();assert.equal($('#page-market').dataset.marketError,undefined);
+ location.hash='#market';window.StrategySelection.publish({source_type:'run',run:'retired'});
+ failure=404;window.hashchange();await tick();
+ assert.equal(window.StrategySelection.read(),null);assert.equal(last('context').selection,'production');
+ location.hash='#market?mode=archive&run=retired';failure=404;window.hashchange();await tick();
+ assert.equal(last('context').run,'retired','never replace an explicitly requested archive');
+ assert.equal($('#market-retry').hidden,false);
+})().catch(e=>{console.error(e);process.exitCode=1;});
+"""
+    subprocess.run(["node", "-e", script, str(WEB)], check=True)

@@ -9,7 +9,31 @@
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/sector.css">
   <link rel="stylesheet" href="/research-v2.css">
+  <link rel="stylesheet" href="/daily.css">
+  <link rel="stylesheet" href="/recap.css">
+  <link rel="stylesheet" href="/expert4.css">
+  <link rel="stylesheet" href="/score-context.css">
+  <link rel="stylesheet" href="/intent.css">
+  <link rel="stylesheet" href="/allocation.css">
+  <link rel="stylesheet" href="/adaptive.css">
+  <link rel="stylesheet" href="/adaptive-portal.css">
+  <link rel="stylesheet" href="/adaptive-replay.css">
+  <script src="/research-jobs.js" defer></script>
+  <script src="/close-diagnostics.js" defer></script>
   <script src="/app.js" defer></script>
+  <script src="/expert4.js" defer></script>
+  <script src="/ml-evolution.js" defer></script>
+  <script src="/adaptive-portal.js" defer></script>
+  <script src="/adaptive.js" defer></script>
+  <script src="/adaptive-lab.js" defer></script>
+  <script src="/adaptive-replay.js" defer></script>
+  <script src="/recap.js" defer></script>
+  <script src="/score-context.js" defer></script>
+  <script src="/intent.js" defer></script>
+  <script src="/quality.js" defer></script>
+  <script src="/allocation.js" defer></script>
+  <script src="/stock4.js" defer></script>
+  <script src="/daily.js" defer></script>
   <script src="/expert.js" defer></script>
   <script src="/lightweight-charts.js" defer></script>
   <script src="/sector-chart.js" defer></script>
@@ -25,40 +49,113 @@
   <a class="skip-link" href="#workspace">跳到工作区</a>
   <div class="layout">
     <aside class="sidebar">
-      <a class="brand" href="#expert" aria-label="KHQuant 研究工作台">
+      <a class="brand" href="#daily" aria-label="KHQuant 收盘总览">
         <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
         <span class="brand-name">KHQuant<small>量化研究工作台</small></span>
       </a>
-      <nav class="navigation" aria-label="工作台导航">
-        <a href="#expert" data-page="expert"><span class="nav-icon icon-models" aria-hidden="true"></span>模型与训练</a>
-        <a href="#backtest" data-page="backtest"><span class="nav-icon icon-tuning" aria-hidden="true"></span>策略回测</a>
-        <a href="#market" data-page="market"><span class="nav-icon icon-stock-chart" aria-hidden="true"></span>市场</a>
-        <a href="#stock-chart" data-page="stock-chart"><span class="nav-icon icon-stock-chart" aria-hidden="true"></span>个股与策略</a>
-        <a href="#data" data-page="data"><span class="nav-icon icon-data" aria-hidden="true"></span>数据与分类</a>
+      <button id="menu-toggle" type="button" aria-controls="main-navigation" aria-expanded="false">全部栏目</button>
+      <nav class="navigation" id="main-navigation" aria-label="工作台导航">
+        <details open><summary class="nav-group">每日决策</summary>
+        <a href="#daily" data-page="daily"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3h7v10H3zm11 0h7v6h-7zM3 17h7v4H3zm11-4h7v8h-7z"/></svg>收盘总览</a>
+        <a href="#portfolio" data-page="portfolio"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M10 3a9 9 0 1 0 11 11H10zM14 2v8h8a9 9 0 0 0-8-8Z"/></svg>组合与持仓</a>
+        <a href="#risk" data-page="risk"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 2 3 6v5c0 5 4 9 9 11 5-2 9-6 9-11V6zM12 8v4m0 4h.01"/></svg>风险中心</a>
+        <a href="#recap" data-page="recap"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 5h16v16H4zM4 10h16M8 3v4m8-4v4M8 16l3 2 5-5"/></svg>策略复盘</a>
+        </details>
+        <details open><summary class="nav-group">我的组合</summary>
+        <a href="#intent" data-page="intent"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7h18v14H3zM8 7V3h8v4M3 12h18M10 11v3h4v-3"/></svg>个人意向组合</a>
+        <a href="#watch" data-page="watch"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 2l3 6 7 1-5 5 1 7-6-3-6 3 1-7-5-5 7-1z"/></svg>自选观察</a>
+        </details>
+        <details open><summary class="nav-group">市场研究</summary>
+        <a href="#market" data-page="market"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3v18h18M6 14l5-6 4 4 6-8M16 4h5v5"/></svg>市场</a>
+        <a href="#stock-chart" data-page="stock-chart"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 9h4v8H4zm2-5v5m0 8v4m9-15h4v8h-4zm2-4v4m0 8v5"/></svg>个股与策略</a>
+        </details>
+        <details open><summary class="nav-group">策略实验</summary>
+        <a href="#backtest?selection=production" data-page="backtest"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5v5h5M3 10a9 9 0 1 1 1 7M12 7v5l3 2"/></svg>策略回测</a>
+        <a href="#allocation" data-page="allocation"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h6v6H3zM3 14h6v6H3zM9 7h4v10H9m4-5h3m0-3h5v6h-5z"/></svg>组合研究</a>
+        <a href="#adaptive" data-page="adaptive"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6h5m4 0h9M3 12h12m4 0h2M3 18h2m4 0h12"/><circle cx="10" cy="6" r="2"/><circle cx="17" cy="12" r="2"/><circle cx="7" cy="18" r="2"/></svg>自适应进化</a>
+        <a href="#expert" data-page="expert"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 2 2 7l10 5 10-5zM2 12l10 5 10-5M2 17l10 5 10-5"/></svg>模型与训练</a>
+        </details>
+        <details open><summary class="nav-group">运行管理</summary>
+        <a href="#quality" data-page="quality"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 13h5l3-9 4 16 3-7h5"/></svg>数据与模型质量</a>
+        <a href="#data" data-page="data"><svg aria-hidden="true" viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="8" ry="3.4"/><path d="M4 6v12a8 3.4 0 0 0 16 0V6M4 12a8 3.4 0 0 0 16 0"/></svg>数据与任务</a>
+        <a href="#settings" data-page="settings"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 6h4m6 0h10M2 18h10m6 0h4"/><circle cx="9" cy="6" r="3"/><circle cx="15" cy="18" r="3"/></svg>系统设置</a>
+        </details>
       </nav>
       <div class="sidebar-footer">
-        <span class="footer-dot" aria-hidden="true"></span><div>A 股日频研究<small>本地数据与实验</small></div>
+        <span class="footer-dot" aria-hidden="true"></span><div>A 股日频研究<small>本地模拟 · 无实盘下单</small></div>
       </div>
     </aside>
-    <main class="workspace" id="workspace">
+    <main class="workspace" id="workspace" tabindex="-1">
       <header class="topbar">
         <div class="market-status"><span class="status-dot" id="market-dot" aria-hidden="true"></span><span id="market-status">读取行情覆盖…</span></div>
         <div class="run-picker">
-          <button class="button button-quiet" type="button" id="refresh" title="刷新当前模型和行情">刷新</button>
+          <button type="button" id="theme-switch" class="button button-quiet" title="切换深色模式" aria-label="切换深色模式">
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20.7 14.1A9 9 0 0 1 9.9 3.3 9 9 0 1 0 20.7 14.1Z"/></svg>
+            <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>
+          </button>
+          <button class="button button-quiet" type="button" id="refresh" title="刷新当前页面数据"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M21 4v6h-6m6 0a9 9 0 1 0-1.2 7"/></svg>刷新</button>
         </div>
       </header>
       <div class="workspace-body">
         <div id="notification" class="notification" role="status" hidden></div>
-        <section id="page-expert" class="page" aria-labelledby="expert-title">
+        <div id="report-origin" hidden></div>
+        <section id="page-daily" class="page close-page" aria-labelledby="daily-title">
+          <div class="page-head close-head"><h1 id="daily-title">收盘总览</h1><div class="report-tools"></div></div>
+          <div class="report-content"><p role="status">正在读取最新收盘报告…</p></div>
+        </section>
+        <section id="page-portfolio" class="page close-page" aria-labelledby="portfolio-title" hidden>
+          <div class="page-head close-head"><h1 id="portfolio-title">组合与持仓</h1><div class="report-tools"></div></div>
+          <div class="report-content"><p role="status">正在核对模拟账本…</p></div>
+        </section>
+        <section id="page-risk" class="page close-page" aria-labelledby="risk-title" hidden>
+          <div class="page-head close-head"><h1 id="risk-title">风险中心</h1><div class="report-tools"></div></div>
+          <div class="report-content"><p role="status">正在读取风险检查…</p></div>
+        </section>
+        <section id="page-recap" class="page close-page" aria-labelledby="recap-title" hidden>
+          <div class="page-head close-head"><h1 id="recap-title">策略复盘</h1><div class="report-tools"></div></div>
+          <div class="report-content"><p role="status">正在读取复盘…</p></div>
+        </section>
+        <section id="page-watch" class="page" hidden></section>
+        <section id="page-intent" class="page" aria-label="个人意向组合" hidden></section>
+        <section id="page-quality" class="page" aria-label="数据与模型质量" hidden></section>
+        <section id="page-allocation" class="page" aria-label="组合研究" hidden></section>
+        <section id="page-adaptive" class="page" aria-label="自适应进化" hidden></section>
+        <section id="page-settings" class="page" aria-labelledby="settings-title" hidden>
+          <div class="page-head"><h1 id="settings-title">系统设置</h1><p>显示偏好保存在本机浏览器。训练与风险参数由对应的研究任务管理。</p></div>
+          <div class="overview-grid">
+            <section class="panel">
+              <div class="panel-head"><h2>显示偏好</h2></div>
+              <div class="panel-inset">
+                <label class="field">工作台主题<select id="theme-preference"><option value="light">浅色</option><option value="dark">深色</option><option value="auto">跟随系统</option></select></label>
+                <label class="field">初始模拟账户<select id="account-preference"><option value="production">生产模型</option><option value="research_best">研究优选</option></select></label>
+                <label class="field">收益曲线初始区间<select id="range-preference"><option value="20">近 20 个交易日</option><option value="60">近 60 个交易日</option><option value="120">近 120 个交易日</option><option value="0">全部</option></select></label>
+                <label class="check-field"><input id="refresh-preference" type="checkbox" checked>自动刷新最新收盘报告</label>
+                <p class="strategy-note">页面可见时每 30 秒检查一次。选定历史报告后，刷新仍保留该版本。</p>
+                <p id="preference-status" role="status"></p>
+              </div>
+            </section>
+            <section class="panel">
+              <div class="panel-head"><h2>自动任务与风险参数</h2></div>
+              <div class="settings-links">
+                <a href="#data">收盘更新与失败恢复<small id="close-schedule">查看行情、评分、回测与报告进度</small></a>
+                <a href="#expert">重训周期与版本管理<small>核对选优规则、模拟表现和版本切换记录</small></a>
+                <a href="#expert?mode=bayesian&amp;search=joint">自动联合优化<small>管理自动优化、融合选项和生产升级</small></a>
+                <a href="#expert?mode=bayesian">组合参数与仓位约束<small>设置单股和行业权重上限、搜索区间</small></a>
+                <a href="#backtest?selection=production">模拟交易成本<small>设置回测资金、佣金及滑点</small></a>
+              </div>
+            </section>
+          </div>
+        </section>
+        <section id="page-expert" class="page" aria-labelledby="expert-title" hidden>
           <div class="page-head">
             <h1 id="expert-title">模型与训练</h1>
-            <p>配置 KNN、多模态与 RAG，跟踪训练和策略优化。</p>
+            <p>跟踪模型进化与发布记录，配置 KNN、多模态与 RAG。</p>
           </div>
           <section class="panel lifecycle-panel" id="expert-lifecycle" aria-labelledby="expert-lifecycle-title">
             <div class="panel-head"><h2 id="expert-lifecycle-title">模型生命周期</h2><span class="pill" id="expert-lifecycle-state">读取中</span></div>
             <div class="lifecycle-models" id="expert-lifecycle-models"></div>
             <dl class="lifecycle-dates" id="expert-lifecycle-dates"></dl>
-            <p class="expert-status" id="expert-lifecycle-status" role="status">正在核对生产版本与研究候选…</p>
+            <p class="expert-status" id="expert-lifecycle-status" role="status">正在核对当前版本与优化轮次…</p>
             <p class="expert-status" id="expert-lifecycle-optimization" role="status" hidden></p>
             <form class="panel-inset lifecycle-controls" id="expert-lifecycle-controls">
               <label class="check-field"><input type="checkbox" name="training_enabled" disabled>自动完整重训</label>
@@ -70,6 +167,7 @@
             </form>
             <details class="panel-inset lifecycle-history"><summary>晋升规则与替换记录</summary><div id="expert-lifecycle-policy"></div><div id="expert-lifecycle-events"></div></details>
           </section>
+          <div id="close-evolution" hidden></div>
           <details class="panel research-v2" id="research-v2-expert">
             <summary>策略研究中心 <span>专家质量与融合排名</span></summary>
             <div class="rv-body"></div>
@@ -187,8 +285,8 @@
             <div id="expert-setup" class="expert-setup" aria-label="研究口径" aria-live="polite"></div>
             <p id="expert-status" class="expert-status" role="status">读取专家工作台…</p>
             <div id="expert-bayesian" class="expert-form" hidden>
-              <div id="expert-bayesian-baseline" aria-label="生产基线与搜索范围"></div>
               <div id="expert-evolution" class="stock-chart-note" hidden>
+                <strong>自动进化 · 收盘后按已发布规则执行</strong>
                 <div class="expert-form-actions">
                   <label class="check-field"><input type="checkbox" id="expert-evolution-enabled" disabled>数据更新后自动联合优化</label>
                   <label class="check-field"><input type="checkbox" id="expert-evolution-rag" disabled>全量 RAG 融合</label>
@@ -198,9 +296,10 @@
                 <p class="field-help" id="expert-evolution-status" role="status"></p>
                 <a class="table-button" id="expert-evolution-round" hidden>查看本轮训练报告</a>
               </div>
+              <div id="expert-bayesian-baseline" aria-label="手动试验基线与搜索范围"></div>
               <form id="expert-bayesian-form" class="expert-bayesian-form">
                 <div class="expert-bayesian-scope">
-                  <label class="field">评分来源
+                  <label class="field">手动试验评分来源
                     <select name="rag_panel_run_id" aria-describedby="expert-bayesian-rag-status" disabled>
                       <option value="">KNN＋多模态（原有流程）</option>
                     </select>
@@ -329,9 +428,11 @@
         </section>
         <section id="page-data" class="page" aria-labelledby="data-title" hidden>
           <div class="page-head">
-            <h1 id="data-title">数据与分类</h1>
-            <p>核对行情覆盖、分类资料和历史股票池。</p>
+            <h1 id="data-title">数据与自动任务</h1>
+            <p>查看收盘进度与待补数据，展开各阶段核对明细。</p>
           </div>
+          <div id="data-attention" class="close-notice" role="status" hidden></div>
+          <div id="close-receipt" hidden></div>
           <div class="overview-grid">
             <div class="stack">
               <section class="panel" aria-labelledby="coverage-title">
@@ -340,6 +441,8 @@
                 <div id="data-detail" class="panel-inset"></div>
               </section>
               <div id="universe-content" class="stack" hidden></div>
+              <section class="panel" id="close-monitor" aria-label="自动收盘核验" hidden></section>
+              <section class="panel" id="risk-evidence" aria-label="风险警示证据" hidden></section>
               <section class="panel" aria-labelledby="classification-title">
                 <div class="panel-head"><h2 id="classification-title">时点分类</h2><span class="pill">静态特征</span></div>
                 <div id="classification-detail" class="panel-inset"></div>
@@ -347,17 +450,32 @@
             </div>
             <div class="stack">
               <section class="panel" aria-labelledby="data-update-title">
-                <div class="panel-head"><h2 id="data-update-title">数据更新</h2><span class="pill" id="data-update-state">未开始</span></div>
+                <div class="panel-head"><h2 id="data-update-title">收盘自动工作流</h2><span class="pill" id="data-update-state" role="status">未开始</span></div>
                 <div class="panel-inset">
-                  <p>更新原始仓已有股票的最近完整收盘日线和沪深300基准。</p>
                   <p id="data-update-timing" class="strategy-note" hidden></p>
+                  <div id="task-progress" hidden></div>
                   <dl class="metrics" id="data-update-metrics"></dl>
                   <p id="data-benchmark-quality" class="strategy-note" role="status" hidden></p>
-                  <button class="button button-primary" type="button" id="update-data" disabled>更新数据</button>
+                  <div class="data-update-actions">
+                    <button class="button button-primary" type="button" id="update-data" disabled>更新并自动处理</button>
+                    <button class="button button-quiet" type="button" id="resume-data" disabled hidden>恢复未完成任务</button>
+                  </div>
+                  <p id="resume-help" class="strategy-note" hidden></p>
                   <p id="data-update-status" role="status" aria-live="polite">正在读取更新状态…</p>
-                  <ol id="data-pipeline" class="data-pipeline" aria-label="更新处理阶段"></ol>
+                  <ol id="data-pipeline" class="close-steps" aria-label="收盘处理阶段"></ol>
+                  <details class="update-history" id="data-training-tasks" hidden>
+                    <summary>训练与进化</summary>
+                    <div class="data-task-alerts" hidden></div>
+                    <ol class="data-pipeline" aria-label="训练与进化"></ol>
+                    <p id="data-research-cutoff" class="strategy-note"></p>
+                  </details>
+                  <details class="update-history" id="data-research-tasks" hidden>
+                    <summary>研究辅助</summary>
+                    <div class="data-task-alerts" id="data-research-alerts" hidden></div>
+                    <ol class="data-pipeline" aria-label="研究辅助"></ol>
+                  </details>
                   <details class="update-history"><summary>上次任务明细</summary><div id="data-update-result"></div></details>
-                  <p id="data-research-cutoff" class="strategy-note"></p>
+                  <details class="update-history" hidden><summary>近期更新记录</summary><ol id="data-update-history"></ol></details>
                 </div>
               </section>
               <section class="panel" aria-labelledby="data-study-title">
@@ -371,7 +489,7 @@
           <div class="page-head">
             <h1 id="strategy-title">策略回测</h1>
             <p>运行策略回测，查看扣费收益与同期基准。</p>
-            <a id="strategy-current-link" class="button button-primary" href="#backtest" hidden>返回默认回测</a>
+            <a id="strategy-current-link" class="button button-primary" href="#backtest?selection=production" hidden>返回当前生产</a>
           </div>
           <p id="strategy-view-status" class="notification" role="status" hidden></p>
           <p class="notification" id="strategy-model-context" role="status" hidden></p>
@@ -409,6 +527,11 @@
                 <p id="strategy-watch-status" class="strategy-note" role="status">空名单时运行全池。</p>
                 <p id="strategy-rag-watch-scope" class="strategy-note" hidden></p>
                 <ul id="strategy-watchlist" class="strategy-chips" aria-label="已选关注股" hidden></ul>
+                <div class="ip-actions">
+                  <button type="button" class="button button-quiet" data-intent-import="backtest">保存为意向组合</button>
+                  <button type="button" class="button button-quiet" data-intent-import="append">加入已有组合</button>
+                  <a href="#intent">查看组合收益</a>
+                </div>
                 <div class="strategy-watch-actions">
                   <details id="strategy-paste">
                     <summary>批量粘贴代码</summary>
@@ -568,21 +691,35 @@
         <section id="page-market" class="page" aria-labelledby="market-title" hidden>
           <div class="page-head market-heading">
             <h1 id="market-title">市场</h1>
-            <p>收盘行情、行业强弱与策略选股，在同一处核对。</p>
             <div class="market-mode-picker" role="group" aria-label="市场查看模式">
               <button type="button" class="button button-quiet" data-market-mode="latest" aria-pressed="true">最新市场</button>
               <button type="button" class="button button-quiet" data-market-mode="archive" aria-pressed="false">回测复盘</button>
             </div>
           </div>
-          <div id="market-freshness" class="market-freshness" aria-label="数据日期与同步状态" aria-live="polite"></div>
+          <section class="panel market-snapshot" aria-labelledby="market-source" hidden>
+            <div class="market-source-heading">
+              <h2 id="market-source"></h2>
+              <span id="market-source-state" class="pill"></span>
+              <span id="market-account-basis"></span>
+              <a id="market-task-link" class="table-button" href="#data" hidden>检查收盘任务</a>
+              <a id="market-verified-link" class="table-button" href="#market" hidden>查看已核验日报</a>
+              <a id="market-portfolio-link" class="table-button" hidden>查看组合与持仓</a>
+            </div>
+            <div id="market-freshness" class="market-freshness" aria-label="数据日期与同步状态" aria-live="polite"></div>
+            <div class="market-shortcuts" role="group" aria-label="跳至策略记录">
+              <button type="button" class="table-button" data-market-jump="candidates">每日评分 <strong id="market-score-count"></strong></button>
+              <button type="button" class="table-button" data-market-jump="positions">收盘持仓 <strong id="market-holding-count"></strong></button>
+              <button type="button" class="table-button" data-market-jump="plan">次日预案 <strong id="market-plan-brief"></strong></button>
+            </div>
+          </section>
           <section class="panel market-browser" aria-label="市场档案与日期">
             <div class="market-controls">
-              <label class="field" for="market-selection">策略来源<select id="market-selection"><option value="follow">跟随策略回测</option><option value="research_best">研究最优</option><option value="production">当前生产</option></select></label>
+              <label class="field" for="market-selection">策略来源<select id="market-selection"><option value="follow">跟随策略回测</option><option value="production">当前生产</option><option value="research_best">研究最优</option></select></label>
               <label class="field" for="market-date">交易日期<input id="market-date" type="date" disabled></label>
               <div class="market-date-actions" role="group" aria-label="切换市场交易日">
                 <button type="button" class="button button-quiet" id="market-day-prev" aria-label="上一交易日" disabled>上一日</button>
                 <button type="button" class="button button-quiet" id="market-day-next" aria-label="下一交易日" disabled>下一日</button>
-                <button type="button" class="table-button" id="market-follow-latest">返回最新</button>
+                <button type="button" class="table-button" id="market-follow-latest" hidden>返回最新生产</button>
               </div>
               <label class="field" for="market-account">账户<select id="market-account" disabled></select></label>
               <label class="field" for="market-cost">成本<select id="market-cost"><option value="normal">常规成本</option><option value="double">双倍成本</option></select></label>
@@ -594,6 +731,7 @@
             </div>
             <div class="market-context">
               <p id="market-page-status" class="strategy-note" role="status" aria-live="polite">正在核对行情与策略来源…</p>
+              <button type="button" id="market-retry" class="button button-quiet" hidden>重试</button>
               <button type="button" id="market-end-jump" class="table-button" aria-controls="market-end-actions" hidden>期末操作</button>
               <details id="market-archive-details" class="market-archive-details" hidden>
                 <summary>来源与覆盖 <span id="market-archive-model-brief" hidden></span></summary>
@@ -602,7 +740,7 @@
             </div>
           </section>
           <details class="panel research-v2" id="research-v2-market">
-            <summary>策略研究中心 <span>历史市场状态与候选排名</span></summary>
+            <summary>策略研究中心 <span>V2 市场状态与候选排名</span></summary>
             <div class="rv-body"></div>
           </details>
           <div id="market-modern" class="market-modern" hidden>
@@ -654,11 +792,36 @@
               </div>
             </section>
           </div>
-          <section id="market-strategy" class="panel market-strategy" aria-labelledby="market-strategy-title" hidden>
+          <section id="market-strategy" class="panel market-strategy" aria-labelledby="market-strategy-title" tabindex="-1" hidden>
             <div class="panel-head"><div><h2 id="market-strategy-title">策略选股与持仓</h2><p id="market-strategy-identity" class="strategy-note"></p></div><span class="pill" id="market-strategy-state"></span></div>
             <p id="market-strategy-notice" class="market-strategy-notice" role="status"></p>
             <dl id="market-strategy-summary" class="metrics"></dl>
-            <div class="market-strategy-tabs" role="group" aria-label="策略记录类型"><button class="button button-quiet" type="button" data-market-table="candidates" aria-pressed="true">评分候选</button><button class="button button-quiet" type="button" data-market-table="targets" aria-pressed="false">组合目标</button><button class="button button-quiet" type="button" data-market-table="positions" aria-pressed="false">持仓</button><button class="button button-quiet" type="button" data-market-table="orders" aria-pressed="false">委托</button><button class="button button-quiet" type="button" data-market-table="trades" aria-pressed="false">成交</button></div>
+            <div class="market-strategy-tabs" role="group" aria-label="策略记录类型">
+              <button class="button button-quiet" type="button" data-market-table="candidates" aria-pressed="true">每日评分</button>
+              <button class="button button-quiet" type="button" data-market-table="positions" aria-pressed="false">收盘持仓</button>
+              <button class="button button-quiet" type="button" data-market-table="plan" aria-pressed="false">次日预案</button>
+              <button class="button button-quiet" type="button" data-market-table="targets" aria-pressed="false">历史调仓目标</button>
+              <button class="button button-quiet" type="button" data-market-table="orders" aria-pressed="false">委托</button>
+              <button class="button button-quiet" type="button" data-market-table="trades" aria-pressed="false">成交</button>
+            </div>
+            <div class="market-scope">
+              <div id="market-score-filter" role="group" aria-label="每日评分范围">
+                <button type="button" class="table-button" data-market-filter="all" aria-pressed="true">全池</button>
+                <button type="button" class="table-button" data-market-filter="industry" aria-pressed="false">当前行业</button>
+              </div>
+              <span id="market-table-note"></span>
+              <button type="button" class="table-button" id="market-table-retry" hidden>重试</button>
+            </div>
+            <div id="market-score-summary" class="market-scope" hidden>
+              <div role="group" aria-label="按评分状态筛选">
+                <button type="button" data-score-status="all" aria-pressed="true">全部</button>
+                <button type="button" data-score-status="normal" aria-pressed="false">正常融合</button>
+                <button type="button" data-score-status="fallback" aria-pressed="false">评分回退</button>
+                <button type="button" data-score-status="disabled" aria-pressed="false">未启用 RAG</button>
+                <button type="button" data-score-status="unknown" aria-pressed="false">待核验</button>
+              </div>
+              <span id="market-score-comparison"></span>
+            </div>
             <p id="market-strategy-evidence-note" class="market-strategy-notice" hidden></p>
             <div id="market-strategy-rows" aria-live="polite"></div>
             <div class="market-strategy-pager"><button type="button" class="button button-quiet" data-market-page="prev">上一页</button><span id="market-strategy-pages"></span><button type="button" class="button button-quiet" data-market-page="next">下一页</button><div id="market-strategy-downloads" class="strategy-downloads"></div></div>
@@ -700,7 +863,13 @@
                   <label class="field">滑点（万分之）<input id="stock-chart-slippage" type="number" min="0" step="any" inputmode="decimal"></label>
                 </div>
               </details>
+              <div class="stock-chart-model">
+                <span id="stock-replay-coverage" role="status"></span>
+                <button type="button" class="table-button" id="stock-replay-suggest" hidden>使用可回放区间</button>
+                <button type="button" class="table-button" id="stock-replay-retry" hidden>重新核验</button>
+              </div>
               <button class="button button-quiet" type="button" id="stock-chart-replay" disabled>运行单股回放</button>
+              <a class="table-button" id="stock-replay-result" hidden></a>
               <div id="stock-chart-current-model" class="stock-chart-model" role="status"></div>
               <label class="check-field"><input type="checkbox" id="stock-chart-overlay" aria-describedby="stock-chart-overlay-status"> <span id="stock-chart-overlay-label">叠加全池组合动作</span></label>
               <div class="stock-chart-model"><span id="stock-chart-overlay-status" role="status"></span><span id="stock-chart-portfolio-links" class="stock-chart-model"></span></div>
@@ -737,6 +906,26 @@
                     <button type="button" data-stock-window="20">20根</button>
                     <button type="button" id="stock-research-fullscreen">全屏</button>
                   </div>
+                  <div class="stock-forecast-actions">
+                    <button class="button button-quiet" type="button" id="stock-forecast-settings" aria-controls="stock-forecast-form" aria-expanded="false">参数与历史</button>
+                    <button class="button button-primary" type="button" id="stock-forecast-run" disabled>执行未来预测</button>
+                  </div>
+                </div>
+                <form id="stock-forecast-form" aria-label="未来五个交易日预测参数" hidden>
+                  <fieldset id="stock-forecast-fields" disabled>
+                    <label class="field">预测模式<select name="mode"><option value="fusion">多专家融合</option><option value="kronos">仅 Kronos</option></select></label>
+                    <label class="field">历史日线（根）<select name="lookback"><option>128</option><option>256</option><option>512</option></select></label>
+                    <label class="field">采样路径（条）<select name="samples"><option>128</option><option>256</option><option>512</option></select></label>
+                    <label class="field">采样温度<input name="temperature" type="number" value="0.8" min="0" max="2" step="any" required></label>
+                    <label class="field">Top-p<input name="top_p" type="number" value="0.9" min="0" max="1" step="any" required></label>
+                    <label class="field">随机种子<input name="seed" type="number" value="42" min="0" max="2147483647" step="1" required></label>
+                  </fieldset>
+                  <p class="stock-research-note">从图中最后一个真实收盘日向后预测 5 个交易日。Kronos 每批采样 128 条，融合模式另用 RAG、KNN 和多模态评分调整路径权重。</p>
+                  <label class="field">同一股票与截止日的预测历史<select id="stock-forecast-history" disabled></select></label>
+                  <p id="stock-forecast-history-note" class="stock-research-note" role="status"></p>
+                </form>
+                <div class="stock-forecast-status" id="stock-forecast-status" role="status" hidden>
+                  <span id="stock-forecast-message"></span><progress id="stock-forecast-progress" max="100" aria-label="预测进度" hidden></progress>
                 </div>
                 <details class="stock-layer-picker">
                 <summary>图层与冻结预测 <span id="stock-layer-status"></span></summary>
@@ -757,10 +946,13 @@
                   <label><input type="checkbox" data-research-layer="boll">BOLL</label>
                   <label><input type="checkbox" data-research-layer="chips">70%筹码估算</label>
                   </fieldset>
-                  <fieldset><legend>冻结预测</legend>
-                  <label><input type="checkbox" data-research-layer="prediction" disabled>预测中位数</label>
+                  <fieldset id="stock-forecast-layers"><legend>冻结预测</legend>
+                  <label><input type="checkbox" data-research-layer="prediction" disabled>Kronos 中位数</label>
+                  <label><input type="checkbox" data-research-layer="fusion" disabled>融合中位数</label>
+                  <label><input type="checkbox" data-research-layer="candles" disabled>Kronos 预测 K 线</label>
                   <label><input type="checkbox" data-research-layer="band" disabled>P10–P90</label>
                   <label><input type="checkbox" data-research-layer="samples" disabled>有效样本路径</label>
+                  <label><input type="checkbox" data-research-layer="cutoff" disabled>实测截止线</label>
                   </fieldset>
                 </div>
                 <div class="stock-research-structure-legend">
@@ -781,6 +973,7 @@
                 <div id="stock-research-indicator-readout" class="stock-research-indicator-readout"></div>
                 <div class="stock-research-selection" id="stock-research-selection" hidden><span id="stock-research-selection-caption"></span><button type="button" id="stock-research-reset-selection">取消固定</button></div>
                 <div class="stock-research-timeline"><span id="stock-research-visible-range"></span><input type="range" id="stock-research-pan" aria-label="平移时间窗口" min="0" value="0" step="1"><span>滚轮缩放 · 拖动平移 · 点击固定 · Esc取消</span></div>
+                <section id="stock-forecast-summary" aria-label="未来五日预测与专家评分" hidden></section>
                 <div class="stock-chart-foot">
                   <div class="stock-chart-legend" aria-label="图表事件图例">
                     <span class="stock-chart-side-buy"><i class="stock-chart-glyph fill" aria-hidden="true"></i>买入</span>
@@ -880,7 +1073,7 @@
               <button type="button" role="tab" aria-selected="false" data-research-tab="stock-research-audit-panel" id="stock-research-audit-tab" aria-controls="stock-research-audit-panel" tabindex="-1">数据与质量</button>
             </div>
             <div class="stock-research-tabcontent" id="stock-research-history-panel" role="tabpanel" aria-labelledby="stock-research-history-tab"><p class="stock-research-note">锚点与确认时钟分开；形成中结构会变化。下表是本次截止日的回溯派生结果。</p><div class="table-scroll" id="stock-research-history-table"></div></div>
-            <div class="stock-research-tabcontent" id="stock-research-forecast-panel" role="tabpanel" aria-labelledby="stock-research-forecast-tab" hidden><div class="table-scroll" id="stock-research-forecast-table"></div><p class="stock-research-note">P10–P90 是有效采样的收盘价分位区间；上涨样本比例不等于校准概率、历史胜率或收益认证。</p></div>
+            <div class="stock-research-tabcontent" id="stock-research-forecast-panel" role="tabpanel" aria-labelledby="stock-research-forecast-tab" hidden><div class="table-scroll" id="stock-research-forecast-table"></div><p class="stock-research-note">P10–P90 为采样收盘价分位区间（元）。融合列按专家评分调整样本权重。变化以最后真实收盘价为基准，上涨样本比例不代表胜率。</p></div>
             <div class="stock-research-tabcontent" id="stock-research-audit-panel" role="tabpanel" aria-labelledby="stock-research-audit-tab" hidden><pre id="stock-research-audit"></pre></div>
           </section>
           <section class="panel stock-research-sources" aria-labelledby="stock-research-sources-title">

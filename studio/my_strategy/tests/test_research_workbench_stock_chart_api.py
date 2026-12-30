@@ -52,6 +52,8 @@ def _table(path, rows):
 
 @pytest.fixture
 def study(tmp_path, monkeypatch):
+    # Synthetic warehouse dates and prices must not be joined to local production evidence.
+    monkeypatch.setattr("my_strategy.research_workbench.stock_chart_volume.REFERENCES", ())
     root = tmp_path / "runs"
     monkeypatch.setattr(latent_api, "RUNS", root)
     monkeypatch.setattr(stock_chart_legacy, "catalog", lambda symbol: [{"id": "rule:ma_cross", "label": "均线"}])

@@ -84,6 +84,57 @@ def test_stale_snapshot_and_abstention_are_not_used_as_current(tmp_path, monkeyp
     assert store.stock_result("600001.SH", as_of="2026-12-08", root=tmp_path)["status"] == "waiting"
 
 
+def test_gap_diagnostic_does_not_credit_missed_sessions(tmp_path, monkeypatch):
+    from my_strategy.research_workbench import data_api
+
+    c = _candidate(tmp_path)
+    store.activate(c["candidate_id"], root=tmp_path)
+    store.publish_day(tmp_path, c, "shadow", "2026-12-08", rows=[_row()], ledger=[], metadata={"index_revision": "old"})
+    jobs._abstain(tmp_path, c, "2026-12-11", "交易日缺口")
+    monkeypatch.setattr(store, "root_path", lambda: tmp_path)
+    monkeypatch.setattr(store, "_data_dates", lambda: {"data_date": "2026-12-11"})
+    monkeypatch.setattr(jobs, "trading_sessions", lambda: pd.bdate_range("2026-12-08", "2026-12-11"))
+    assert not store.gap_evidence("2026-12-09")
+    record = store.status()
+    assert (record["status"], record["prospective_sessions"]) == ("abstain", 0)
+    assert record["first_missing"] == "2026-12-09" and record["last_verified"] == "2026-12-08"
+    text = data_api._interruption("shadow", "2026-12-11", "交易日缺口")
+    assert "2026-12-09" in text and "不补记" in text
+    write_json(store._snapshot_path(tmp_path, c["candidate_id"], "shadow", "2026-12-08"), {})
+    assert "无法核验" in data_api._interruption("shadow", "2026-12-11", "交易日缺口")
+
+
+def test_interrupted_release_has_read_only_diagnostics(tmp_path, monkeypatch):
+    from my_strategy.research_workbench import rag_expert_fusion_cli as cli
+
+    def reject(*args):
+        raise ValueError("unverified")
+
+    monkeypatch.setattr(cli.release, "status", reject)
+    monkeypatch.setattr(cli.release, "signal", reject)
+    monkeypatch.setattr(cli.live, "root_path", lambda: tmp_path)
+    monkeypatch.setattr(cli.live, "status", lambda: dict(status="blocked", reason="冻结版本不同"))
+    monkeypatch.setattr(cli.live, "_policy_sha", lambda: {"execution.py": "new"})
+    lock = dict(schema=cli.live.LOCK_SCHEMA, first_session="2026-12-09", policy_sha256={"execution.py": "old"})
+    write_json(tmp_path / "forward-lock.json", dict(lock, sha256=stable_hash(lock)))
+    write_json(tmp_path / "forward-attempt.json", dict(as_of="2026-12-23"))
+    handler = Handler()
+    cli.handle_get(handler, cli.PREFIX + "status", "")
+    code, result = handler.response
+    assert code == 200 and result["status"] == "blocked" and result["official"] is False
+    assert result["changed_methods"] == ["execution.py"]
+    assert result["scheduled_first_session"] == "2026-12-09" and result["attempt_day"] == "2026-12-23"
+    assert "禁止跨版本" in result["recovery"]
+    for action, query in (("signal", ""), ("status", "x=1")):
+        cli.handle_get(handler, cli.PREFIX + action, query)
+        assert handler.response[0] == 400
+    monkeypatch.setattr(cli.live, "status", lambda: dict(status="collecting"))
+    with pytest.raises(ValueError):
+        cli.observation_status()
+    monkeypatch.setattr(cli.release, "status", lambda: {"official": True, "forward": {"status": "collecting"}})
+    assert cli.observation_status() == cli.release.status()
+
+
 def test_registry_prevents_generic_champion_transition(tmp_path):
     registry = ModelRegistry(tmp_path / "registry.sqlite", snapshot_path=tmp_path / "registry.json")
     registered = registry.register(name="shadow", kind=store.KIND, run_id="test-shadow")

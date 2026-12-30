@@ -1,8 +1,14 @@
 from contextlib import nullcontext
 
 import pandas as pd
+import pytest
 
-from my_strategy.research_workbench import expert_api, expert_joint_evolution as evolution, latent_api, market_update
+from my_strategy.research_workbench import direct_release, expert_api, expert_joint_evolution as evolution, latent_api, market_update
+
+
+@pytest.fixture(autouse=True)
+def legacy_scheduler(monkeypatch):
+    monkeypatch.setattr(direct_release, "enabled", lambda: False)
 
 
 def test_production_promotion_switch_is_independent_of_scheduling(tmp_path, monkeypatch):
@@ -156,6 +162,77 @@ def test_full_rag_waits_for_current_index_and_deduplicates_verified_day(tmp_path
     evolution._save(evolution._state() | {"rag_day": date, "rag_fingerprint": f"index-{date}"})
     evolution.notify_update(proof)
     assert launched == [date]
+
+
+def test_new_round_waits_for_due_pair_across_restart_and_worker_race(tmp_path, monkeypatch):
+    from my_strategy.research_workbench import data_update, expert_full_rag_auto as auto, expert_retraining as training
+
+    day = "2026-12-18"
+    receipt = {"status": "completed", "target_date": day, "raw_db_path": str(tmp_path / "raw.db"),
+               "coverage": {"target_date": day, "passed": True}}
+    monkeypatch.setattr(evolution, "raw_db_path", lambda: tmp_path / "raw.db")
+    monkeypatch.setattr(evolution, "_STATE", tmp_path / "state.json")
+    monkeypatch.setattr(evolution, "_latest_update", lambda: receipt)
+    monkeypatch.setattr(latent_api, "_submission", nullcontext)
+    monkeypatch.setattr(auto, "evidence_key", lambda _: "index")
+    monkeypatch.setattr(data_update, "trading_sessions", lambda: pd.bdate_range("2026-12-11", day))
+    trained = {"state": "completed", "completed_through": "2026-12-11", "interval_sessions": 5,
+               "jobs": {"standard": "s", "trend": "t"}, "snapshot_id": "abc",
+               "panels": {"standard": "ps", "trend": "pt"}, "source_pair": {"standard_run_id": "s", "trend_run_id": "t"}}
+    monkeypatch.setattr(training, "_read", lambda: trained)
+    launched = []
+    monkeypatch.setattr(evolution, "_launch", lambda value: launched.append(value["pending_date"]))
+    evolution._save({"enabled": True, "training_enabled": True, "rag_round_enabled": True})
+    evolution.notify_update(receipt)
+    assert not launched and evolution._state()["state"] == "waiting_training"
+    for state in ("queued", "training", "scoring", "failed", "blocked"):
+        trained["state"] = state
+        evolution.recover()
+        assert not launched
+    trained.update(state="completed", completed_through=day)
+    evolution.recover()
+    assert launched == [day]
+    trained.update(state="training")
+    assert evolution._run_rag_step(evolution._state(), day)
+    assert evolution._state()["state"] == "waiting_training"
+    evolution._save(evolution._state() | {"rag_round": {"status": "collecting", "round_id": "locked"}})
+    evolution.recover()
+    assert launched == [day, day]
+    evolution._save(evolution._state() | {"rag_round": {"status": "completed", "round_id": "locked"}})
+    evolution.recover()
+    assert launched == [day, day]
+
+
+def test_pending_pair_never_falls_back_to_an_older_catalog(monkeypatch):
+    import pytest
+    from my_strategy.research_workbench import expert_full_rag_auto as auto, expert_retraining as training
+
+    monkeypatch.setattr(training, "_read", lambda: {"state": "scoring"})
+    monkeypatch.setattr(expert_api, "_rag_panel_overview", lambda: pytest.fail("must not use the catalog"))
+    with pytest.raises(ValueError, match="重训"):
+        auto.sources()
+
+
+def test_finishing_confirmation_releases_a_new_pair_for_same_day_recovery(tmp_path, monkeypatch):
+    from my_strategy.research_workbench import expert_full_rag_auto as auto, expert_full_rag_round as rounds
+    from my_strategy.research_workbench import expert_retraining as training
+
+    day = "2026-12-18"
+    monkeypatch.setattr(evolution, "_STATE", tmp_path / "evolution.json")
+    monkeypatch.setattr(latent_api, "_submission", nullcontext)
+    monkeypatch.setattr(evolution, "_prepare", lambda _: {})
+    monkeypatch.setattr(evolution, "refresh_replay", lambda *a, **k: {"status": "completed"})
+    monkeypatch.setattr(auto, "evidence_key", lambda _: "fresh")
+    monkeypatch.setattr(auto, "advance", lambda *a: {"status": "completed", "observed_sessions": 20})
+    monkeypatch.setattr(auto, "consider", lambda *a, **k: {"state": "not_replaced"})
+    monkeypatch.setattr(rounds, "load", lambda _: {"request": {"standard_run_id": "old"}})
+    monkeypatch.setattr(training, "_read", lambda: {"state": "completed", "source_pair": {"standard_run_id": "new"}})
+    evolution._save({"enabled": True, "training_enabled": True, "rag_round_enabled": True, "pending_date": day,
+                     "rag_round": {"round_id": "locked", "status": "collecting"}})
+    assert evolution._run_rag_step(evolution._state(), day)
+    current = evolution._state()
+    assert current["rag_round"]["release"]["state"] == "not_replaced"
+    assert evolution._new_round(current, day, "fresh")
 
 
 def test_full_rag_freezes_once_and_promotes_only_after_confirmation(tmp_path, monkeypatch):

@@ -694,6 +694,10 @@ def main(argv: list[str] | None = None) -> int:
         elif name == "capture":
             command.add_argument("bundle", type=Path)
     args = parser.parse_args(argv)
+    if args.command != "status":
+        from my_strategy.cli import require_legacy_command
+
+        require_legacy_command()
     try:
         if args.command == "status":
             result = status(args.run_id)

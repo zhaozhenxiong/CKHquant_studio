@@ -36,13 +36,16 @@ def recover() -> dict:
 
 
 def _loop(stop: Event, heartbeat: dict | None = None) -> None:
-    from . import v2_pipeline
+    from . import (adaptive_evolution, allocation_scheduler, flexible_evolution, ml_evolution,
+                   rotation_observation, stock_score_refresh, v2_pipeline)
 
     heartbeat = heartbeat if heartbeat is not None else {}
     while not stop.is_set():
         heartbeat.update(status="running", heartbeat_at=datetime.now(SHANGHAI).isoformat(timespec="seconds"))
         failed = False
-        for action in (recover, expert_joint_evolution.recover, v2_pipeline.recover):
+        for action in (recover, expert_joint_evolution.recover, v2_pipeline.recover, stock_score_refresh.recover,
+                       allocation_scheduler.recover, flexible_evolution.recover, rotation_observation.recover,
+                       ml_evolution.recover, adaptive_evolution.recover):
             try:
                 action()
             except (OSError, ValueError, KeyError, TypeError, RuntimeError, sqlite3.Error, RouteError) as error:

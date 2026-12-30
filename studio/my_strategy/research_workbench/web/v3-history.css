@@ -1,0 +1,244 @@
+/* Historical research uses the workbench's light and dark theme tokens. */
+#vh .vh-controls,
+#vh .vh-date,
+#vh .vh-nav,
+#vh .vh-lines,
+#vh .vh-state,
+#vh .vh-pager,
+#vh .vh-tools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+}
+#vh .vh-controls {
+  margin: 16px 0;
+}
+#vh .vh-controls small,
+#vh .vh-lines small {
+  margin-left: auto;
+}
+#vh .vh-date {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr) max-content;
+  gap: 0;
+}
+#vh .vh-date select {
+  height: 38px;
+  font-weight: 600;
+  border-radius: 0;
+  text-align: center;
+}
+#vh .vh-step {
+  display: grid;
+  align-items: center;
+  padding: 0 12px;
+  height: 38px;
+  background: var(--wash);
+  border: 1px solid var(--edge);
+  font-size: 13px;
+}
+#vh .vh-step:first-child {
+  border-radius: 6px 0 0 6px;
+  border-right: 0;
+}
+#vh .vh-step:last-child {
+  border-radius: 0 6px 6px 0;
+  border-left: 0;
+}
+#vh .vh-step[aria-disabled] {
+  color: var(--muted);
+  opacity: 0.58;
+}
+#vh .vh-nav {
+  display: inline-grid;
+  grid-template-columns: repeat(3, 1fr);
+  padding: 3px;
+  gap: 3px;
+  border-radius: 7px;
+  background: var(--ground);
+}
+#vh .vh-nav a {
+  padding: 5px 21px;
+  color: var(--muted);
+  text-align: center;
+}
+#vh .vh-nav a[aria-current] {
+  background: var(--main);
+  color: var(--card);
+  border-radius: 5px;
+  font-weight: 650;
+}
+#vh .vh-lines {
+  font-size: 13px;
+  color: var(--muted);
+  padding-top: 5px;
+}
+#vh .vh-lines b {
+  color: var(--ink);
+  font-size: 16px;
+}
+#vh .vh-lines span::before {
+  content: "";
+  display: inline-block;
+  width: 18px;
+  margin-right: 7px;
+  border-top: 3px solid var(--line);
+  vertical-align: middle;
+}
+#vh .vh-plot {
+  display: grid;
+  grid-template-columns: 48px minmax(0, 1fr);
+  gap: 10px;
+  margin-top: 6px;
+}
+#vh .vh-plot > div:first-child {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  align-items: flex-end;
+  padding: 3px 0;
+}
+#vh .vh-track {
+  height: clamp(132px, 14vw, 196px);
+  position: relative;
+}
+#vh .vh-track svg,
+#vh .vh-hits {
+  position: absolute;
+  inset: 0;
+  height: 100%;
+  width: 100%;
+}
+#vh .vh-hits {
+  display: flex;
+}
+#vh .vh-hits a {
+  flex: 1;
+}
+#vh .vh-hits a[aria-current],
+#vh .vh-hits a:hover {
+  background: color-mix(in srgb, var(--main) 12%, transparent);
+  box-shadow: inset 1px 0 var(--main);
+}
+#vh .vh-range {
+  margin: 0 0 13px 58px;
+}
+#vh .vh-state {
+  padding: 11px 13px;
+  background: var(--wash);
+  border-radius: 6px;
+  font-size: 13px;
+}
+#vh .vh-tools input {
+  flex: 1 1 10em;
+  max-width: 320px;
+}
+#vh .vh-tools small {
+  flex: 1 1 20em;
+}
+#vh-rows {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 10px;
+  padding-top: 6px;
+}
+#vh-rows .tbl {
+  width: 100%;
+}
+#vh-rows .tbl-actions {
+  margin-left: auto;
+  gap: 10px;
+}
+#vh .vh-pager {
+  margin: 7px 0;
+  font-size: 13px;
+}
+#vh .vh-pager button {
+  padding: 3px 8px;
+}
+#vh .tbl td:first-child,
+#vh .tbl th:first-child {
+  position: sticky;
+  left: 0;
+  background: var(--wash);
+}
+#vh .tbl th:first-child {
+  z-index: 2;
+}
+#vh .tbl tr:has(a[aria-current]) td {
+  background: var(--soft);
+  color: var(--main);
+  font-weight: 650;
+}
+#vh summary {
+  cursor: pointer;
+  color: var(--main);
+}
+#vh .rule {
+  gap: 16px;
+}
+#vh .rule b {
+  min-width: 0;
+  text-align: right;
+}
+#vh :focus-visible {
+  outline: 2px solid var(--main);
+  outline-offset: 2px;
+}
+
+@media (max-width: 760px) {
+  #vh .vh-controls {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    margin: 12px 0;
+  }
+  #vh .vh-controls select,
+  #vh .vh-nav {
+    width: 100%;
+  }
+  #vh .vh-nav a {
+    padding: 7px 0;
+    font-size: 13px;
+  }
+  #vh .vh-controls small,
+  #vh .vh-lines small {
+    margin-left: 0;
+  }
+  #vh .vh-plot {
+    grid-template-columns: 36px minmax(0, 1fr);
+  }
+  #vh .vh-range {
+    margin-left: 0;
+    gap: 1px;
+    font-size: 11px;
+  }
+  #vh .vh-step {
+    padding: 0 8px;
+  }
+  #vh .vh-date select {
+    padding-inline: 4px;
+  }
+  #vh .vh-state,
+  #vh .vh-pager {
+    gap: 6px 8px;
+  }
+  #vh td,
+  #vh th {
+    padding: 9px 8px;
+  }
+  #vh .tbl td:first-child,
+  #vh .tbl th:first-child {
+    white-space: normal;
+    min-width: 6.6em;
+    max-width: 8.6em;
+  }
+  #vh .vh-tools input {
+    min-width: 0;
+    max-width: 100%;
+  }
+  #vh .vh-tools small {
+    flex-basis: 100%;
+  }
+}

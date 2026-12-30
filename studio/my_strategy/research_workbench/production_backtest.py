@@ -57,6 +57,9 @@ def _full_policy(candidate: dict, weight: int) -> dict:
 
     if rotation := rotation_options(candidate):
         return {"label": f"P7 四批容差 2 点 · RAG {weight}%", "rotation": rotation}
+    internal = candidate.get("params", {}).get("knn_weight_pct", 68)
+    if internal != 68:
+        return {"label": f"KNN {internal}% + 多模态 {100-internal}% · RAG {weight}%"}
     return {"label": f"RAG · 全量融合（{weight}%）"}
 
 
@@ -80,6 +83,7 @@ def _archive(entry: ModelEntry) -> Archive:
             report_url = f"/api/expert/rag-rounds/{entry.run_id}/confirmation.json"
             weight = entry.params["selection"]["rag_weight_pct"]
             extra = {**_full_policy(report.get("candidate", {}), weight),
+                     "default_cost": full_release.COMPARISON_COST,
                      "baseline_label": report["incumbent"]["label"],
                      "model_version": entry.params["model_version"]}
         else:
@@ -129,7 +133,12 @@ def _rehearsals():
 def _production_link(registry: ModelRegistry) -> dict:
     from my_strategy.model_registry.strategy_lifecycle import resolve
 
-    if production := resolve("production", registry):
+    try:
+        production = resolve("production", registry)
+    except _VERIFY_ERRORS:
+        # A verified pinned archive can still repair an unreadable current publication.
+        return {"production_warning": "当前生产凭证不可用，仅展示已核验的固定回放。"}
+    if production:
         return {"production_model": {"model_id": production["package_id"], "label": production["label"]}}
     for kind in _KINDS:
         if entry := registry.champion(kind):
@@ -197,6 +206,21 @@ def _released(entry: ModelEntry) -> dict:
                                     "当前生产 RAG 版本的回测证据无法核验。") from error
 
 
+def _require_legacy(registry: ModelRegistry | None) -> None:
+    """Never resolve a V3 channel via a historical champion or fixed-weight fallback."""
+    from my_strategy.model_registry import v3_lifecycle
+    from my_strategy.model_registry.registry import DEFAULT_REGISTRY_PATH
+
+    from . import v3_runtime
+
+    if registry is None or getattr(registry, "path", None) == DEFAULT_REGISTRY_PATH:
+        enabled = v3_runtime.enabled()
+    else:
+        enabled = isinstance(registry, ModelRegistry) and v3_lifecycle.enabled(registry)
+    if enabled:
+        raise latent_api.RouteError(409, "legacy_disabled", "V3 已接管，旧策略和旧版回放入口已停用。")
+
+
 def current_model(
     registry: ModelRegistry | None = None, *, selection: str = "research_best", model_id: str | None = None,
 ) -> dict:
@@ -205,6 +229,7 @@ def current_model(
     Legacy resolution is retained until the controlled lifecycle migration creates
     the SQLite aliases. A running replay always submits its resolved model ID.
     """
+    _require_legacy(registry)
     if selection not in {"research_best", "production"}:
         raise latent_api.RouteError(400, "invalid_model_selection", "请选择当前生产或研究最优策略。")
     registry = registry or default_registry()
@@ -229,6 +254,7 @@ def current_model(
 
 def _pinned(model_id: str, registry: ModelRegistry | None) -> Archive:
     from my_strategy.model_registry import strategy_lifecycle
+    _require_legacy(registry)
     if not re.fullmatch(r"[0-9a-f]{16}", model_id):
         raise latent_api.RouteError(400, "invalid_backtest_model", "回测模型编号无效。")
     registry = registry or default_registry()

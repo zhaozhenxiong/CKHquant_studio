@@ -8,10 +8,12 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from . import expert_decision_evidence as decisions
+from . import expert_decision_evidence as decisions, expert_promotion_policy as promotion
 
 
 RISK_SCHEMA = "khquant_order_risk_evidence_v1"
+KNN_TIE_LIMIT = promotion.TIE_LIMIT
+KNN_TIE_SESSIONS = promotion.TIE_SESSIONS
 
 
 def portfolio_policy(model: dict):
@@ -132,6 +134,42 @@ def risk_constraints(result: dict, strategy) -> dict:
             "decision": reconciled, "basis": "signal_targets_and_buy_time_cash; marked_weight_drift_allowed", **exposure}
 
 
+def _knn_dispersion_verified(root: Path, report: dict) -> bool:
+    """Check every sealed candidate cross-section after verified_report validated its hashes."""
+    fields = ["knn_rank"] if report["candidate"]["params"]["knn_weight_pct"] else []
+    if report.get("selection_policy"):
+        fields.append("multimodal_rank")
+    if not fields:
+        return False
+    days = report["dates"]
+    limit = min(KNN_TIE_SESSIONS, len(days))
+    if not limit or len(report["observations"]) != len(days):
+        return False
+    streak = dict.fromkeys(fields, 0)
+    for day, item in zip(days, report["observations"], strict=True):
+        path = root / "confirmation-observations" / day / "selected.parquet"
+        try:
+            rows = pd.read_parquet(path, columns=["date", "stock", *fields])
+        except (OSError, ValueError, KeyError):
+            return False
+        proof = (item["source"].get("experts") or {}).get("selected") or {}
+        if (item["session"] != day or proof.get("generated_dates") != [day]
+                or len(rows) < 2 or len(rows) != proof.get("eligible_tail_rows", len(rows))
+                or not pd.to_datetime(rows["date"], errors="coerce").eq(pd.Timestamp(day)).all()
+                or rows["stock"].isna().any() or not rows["stock"].is_unique):
+            return False
+        for field in fields:
+            observed = rows[field].dropna() if field == "multimodal_rank" else rows[field]
+            ranks = pd.to_numeric(observed, errors="coerce")
+            if len(ranks) < 2 or not ranks.between(0, 1, inclusive="right").fillna(False).all():
+                return False
+            share = ranks.value_counts().max() / len(ranks)
+            streak[field] = streak[field] + 1 if share >= KNN_TIE_LIMIT else 0
+            if streak[field] >= limit:
+                return False
+    return True
+
+
 def prospective_checks(report: dict, record: dict) -> dict[str, bool]:
     """Return six explicit checks; missing legacy decision evidence fails risk.
 
@@ -144,18 +182,22 @@ def prospective_checks(report: dict, record: dict) -> dict[str, bool]:
     validated = confirmation.verified_report(report["run_id"])
     if validated != report:
         raise ValueError("发布检查与已核验的确认报告不一致。")
-    folds = [report[arm][cost] for arm in confirmation.ARMS for cost in confirmation.COSTS]
+    costs = report["costs"] if "selection_policy" in record else confirmation.COSTS
+    folds = [report[arm][cost] for arm in confirmation.ARMS for cost in costs]
     checks = {short: all(row.get("verification", {}).get(long) is True for row in folds)
               for short, long in (("cash", "cash_verified"), ("equity", "equity_verified"),
                                   ("next_session", "next_session_verified"))}
     dates, observations = report["dates"], report["observations"]
-    locked = pd.Timestamp(record["frozen_at"])
+    locked = confirmation.clock._timestamp(record["frozen_at"])
+    now = confirmation.clock._now()
     independent = (report.get("mode") == "prospective" and report["locked_at"] == record["frozen_at"]
+                   and report["candidate"] == record["selected"] and report["incumbent"] == record["incumbent"]
                    and len(dates) == len(observations) == record["confirmation_sessions"]
                    and bool(dates) and locked.date().isoformat() < dates[0])
     for day, item in zip(dates, observations, strict=True):
-        stamp = pd.Timestamp(item["observed_at"])
-        independent = independent and item["session"] == day and stamp.date().isoformat() == day and stamp.hour >= 15 and stamp > locked
+        stamp = confirmation.clock._timestamp(item["observed_at"])
+        independent = (independent and item["session"] == day and stamp.date().isoformat() == day
+                       and stamp.hour >= 15 and locked < stamp <= now)
     checks["independent_oos"] = bool(independent)
     causal = bool(independent)
     for field in ("selected", "incumbent"):
@@ -183,8 +225,9 @@ def prospective_checks(report: dict, record: dict) -> dict[str, bool]:
         signals = pd.to_datetime(rag.loc[known, "date"], errors="raise")
         causal = causal and bool(known.any()) and maturity.notna().all() and maturity.lt(signals).all()
     checks["no_leakage"] = bool(causal)
-    checks["risk_constraints"] = (report.get("decision_evidence_schema") == RISK_SCHEMA
-                                  and all(row.get("risk_verification", {}).get("verified") is True for row in folds))
+    checks["risk_constraints"] = (independent and report.get("decision_evidence_schema") == RISK_SCHEMA
+                                  and all(row.get("risk_verification", {}).get("verified") is True for row in folds)
+                                  and _knn_dispersion_verified(root, report))
     return checks
 
 

@@ -207,6 +207,9 @@ def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     args = parse_args()
+    from my_strategy.cli import require_legacy_command
+
+    require_legacy_command()
     db_path = Path(args.db_path)
     run_context = create_run_context(
         task="train-rl-policy",

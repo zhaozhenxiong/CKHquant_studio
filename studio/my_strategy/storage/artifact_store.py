@@ -13,6 +13,7 @@ from pathlib import Path
 import pickle
 import sqlite3
 from tempfile import NamedTemporaryFile
+import time
 from typing import Any
 
 from my_strategy.storage.db_paths import processed_db_path
@@ -238,9 +239,19 @@ def _write_content_addressed(root: Path, payload: bytes, sha256: str, kind: str)
         try:
             temporary.replace(path)
         except (FileExistsError, PermissionError):
-            # Another writer may already have atomically published these bytes.
-            if not path.exists() or hashlib.sha256(path.read_bytes()).hexdigest() != sha256:
+            # Windows can reject the second rename before the first becomes readable.
+            # Only retry the read. Never overwrite the other writer's result.
+            for delay in (0, 0.01, 0.03, 0.1):
+                if delay:
+                    time.sleep(delay)
+                try:
+                    published = path.read_bytes()
+                except (FileNotFoundError, PermissionError):
+                    continue
+                if hashlib.sha256(published).hexdigest() == sha256:
+                    return path
                 raise
+            raise
     finally:
         temporary.unlink(missing_ok=True)
     return path

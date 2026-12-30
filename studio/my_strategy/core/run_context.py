@@ -88,6 +88,10 @@ def make_run_id(task: str = "run", as_of_date: str | date | None = None, commit:
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     date_part = str(as_of_date or date.today()).replace("-", "")
     git_part = (commit or current_git_commit(short=True))[:12]
+    # Standalone Studio archives have no Git checkout. History IDs require an
+    # alphanumeric suffix. The actual git_commit metadata remains NO_GIT.
+    if git_part == "NO_GIT" and task in {"v3-history", "v3-history-replay"}:
+        git_part = "studio300"
     return f"{stamp}-{date_part}-{slugify(task, 36)}-{git_part}"
 
 

@@ -109,3 +109,60 @@ def test_prospective_ranks_are_isolated_on_both_arms(monkeypatch, same_source, c
         delta = .00001
         with pytest.raises(ValueError, match="基准"):
             confirm._read_tape(record, sessions)
+
+
+def test_priority_uses_actual_upgraded_scores_and_sealed_v2_rules(tmp_path, monkeypatch):
+    from my_strategy.research_workbench import v2_rotation_candidate as priority
+
+    days = pd.bdate_range("2025-01-02", periods=6)
+    rows = pd.DataFrame({"date": days.repeat(3), "stock": list("ABC") * 6,
+                         "knn_rank": [.2, .5, .8] * 6, "multimodal_rank": .5})
+    tapes = {k: SimpleNamespace(scores=rows.loc[rows.date.isin(segment)], sessions=segment)
+             for k, segment in zip(rounds.study.DEVELOPMENT, [days[:3], days[3:]], strict=True)}
+    replay = SimpleNamespace(tapes=tapes.__getitem__)
+    path = tmp_path / "rolling.parquet"
+    actual = rows.rename(columns={"knn_rank": "knn_v1", "multimodal_rank": "multi_v2"})
+    actual["fold"] = ["oos_1"] * 9 + ["oos_2"] * 9
+    actual.to_parquet(path)
+    degraded = priority._rotation_quality(replay, path)
+    assert not degraded["knn_weights"]
+    actual["multi_v2"] = [.1, .3, .9] * 6
+    actual.to_parquet(path)
+    measured = priority._rotation_quality(replay, path)
+    assert 68 in measured["knn_weights"]
+
+    policy = rounds.promotion.freeze()
+    source = {"mode": "standard", "source_run_id": "source", "rag_panel_run_id": "rag",
+              "max_fit_end": "2025-01-01", **dict.fromkeys(
+                  ("source_sha256", "source_config_sha256", "scores_sha256"), "a" * 64)}
+    files, models = [], []
+    for name in ("tree", "history"):
+        location = tmp_path / name
+        location.write_bytes(name.encode())
+        digest = priority.expert_replay._sha(location)
+        files.append({"path": name, "sha256": digest})
+        models.append({"source_run_id": "source", "path": str(location), "sha256": digest,
+                       "through": "2025-01-15", "max_label_end": "2025-01-14", "blocks": []})
+    params = {"knn_weight_pct": 68, "rag_weight_pct": 5, "top_n": 8, "rebalance_days": 20,
+              "max_weight": .15, "max_industry_weight": .15}
+    selected = source | {"params": params, "entrypoint": "rotation", "rotation": rounds.ROTATION,
+                         "rotation_expert": models[0], "rotation_history": models[1],
+                         "portfolio": params | {"cash_buffer": 0, "max_board_weight": .5},
+                         "weight_policy": policy["version"]}
+    record = {"run_id": "priority", "selection_policy": policy, "standard": source,
+              "confirmation_sessions": rounds.CONFIRMATION_SESSIONS, "comparison_cost": "double",
+              "request": {"as_of_date": "2025-01-15"}, "first_session": "2025-01-16",
+              "priority_rotation": {"mode": priority.MODE, "files": files, "selection_policy": policy},
+              "selected": selected, "development": {"quality": {"standard": measured},
+                  "weight_policy": policy["version"], "candidates": [selected]}}
+    monkeypatch.setattr(priority.latent_api, "_run_folder", lambda _: tmp_path)
+    rounds._verify_selection(record, record)
+    record["development"]["quality"]["standard"] = degraded
+    with pytest.raises(ValueError, match="质量"):
+        rounds._verify_selection(record, record)
+    del record["selection_policy"]
+    with pytest.raises(ValueError, match="新版晋升"):
+        rounds._verify_selection(record, record)
+    # Previously sealed nominations are still readable.
+    del record["priority_rotation"]["selection_policy"], record["development"]["weight_policy"], selected["weight_policy"]
+    rounds._verify_selection(record, record)

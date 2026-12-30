@@ -92,6 +92,25 @@ def test_manual_replay_uses_current_data_and_real_tpe_phase():
     assert summary["unique_trials"] < summary["total_trials"]
 
 
+def test_new_round_search_skips_other_arms_but_keeps_control_and_stops_when_grid_exhausted():
+    grid = {name: [value] for name, value in study.PORTFOLIO_BASELINE.items()}
+    grid["rebalance_days"] = [10, 12]
+    grid["blend"] = ["68:0", "68:5"]
+    control = study.BASELINE | {"rebalance_days": 10}
+    previous = [control, control | {"rebalance_days": 12}, control | {"rag_weight_pct": 5}]
+
+    def sample():
+        return rd._search(replay=None, standard={"search_space": grid}, point=control,
+                          joint=True, seed=42, trials=8, previous=previous,
+                          score=lambda _, params: {"params": params, "development_net_return": .2})
+
+    rows = sample()
+    assert rows == sample()
+    assert rows[0]["sampling"] == "inherited"
+    assert [r["params"] for r in rows] == [control, control | {"rebalance_days": 12, "rag_weight_pct": 5}]
+    assert sum(r["pruned_duplicates"] for r in rows) == rows[-1]["trial_number"] - 1
+
+
 def test_manual_admission_never_imports_future_parameters_or_manual_returns():
     grid = {"blend": list(study.BLENDS), **study.portfolio.SEARCH_SPACE}
     identity = {"scope": "main_star", "search_space": grid, "expert_mix": study.EXPERT_MIX, "mode": "standard",

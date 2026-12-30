@@ -10,6 +10,15 @@
   const endInput = $("#stock-chart-end");
   const apply = $("#stock-chart-apply");
   const replayButton = $("#stock-chart-replay");
+  const replaySettings = form.querySelector(".stock-chart-settings");
+  const replayCoverage = $("#stock-replay-coverage");
+  const replaySuggest = $("#stock-replay-suggest");
+  const replayRetry = $("#stock-replay-retry");
+  const replayResult = $("#stock-replay-result");
+  const forecastButton = $("#stock-forecast-run");
+  const forecastForm = $("#stock-forecast-form");
+  const forecastHistory = $("#stock-forecast-history");
+  const forecastSettings = $("#stock-forecast-settings");
   const rangeNote = $("#stock-chart-range-note");
   const overlay = $("#stock-chart-overlay");
   const overlayStatus = $("#stock-chart-overlay-status");
@@ -44,7 +53,7 @@
     filter: "all", events: [], byId: new Map(), rows: new Map(), groups: [],
     activeId: "", activeGroup: "", chart: null, bars: new Map(), frame: 0, loading: false, pinned: false,
     dateMode: "auto", manualStart: false, portfolioRequest: 0,
-    appliedRange: null, chartRequestRange: null, dataStatus: null, singleReplay: null,
+    appliedRange: null, chartRequestRange: null, dataStatus: null, singleReplay: null, forecast: null,
   };
   const numeric = (value) => Number.isFinite(num(value));
   const dateText = (value) => typeof value === "string" ? value.slice(0, 10) : "";
@@ -66,8 +75,18 @@
 
   function publishEvidenceContext(result) {
     const meta = result?.research?.meta;
+    const context = result?.context;
+    const expert = context?.profile === "expert";
     const detail = result?.research?.status === "available" && meta?.data_end ? {
       symbol: result.symbol, name: result.name, date: dateText(meta.data_end),
+      start: local.appliedRange?.start || context?.start,
+      end: local.appliedRange?.end || context?.end,
+      report: ScoreContext.report(urlHash()),
+      replay: context?.run_id ? {
+        replay: context.run_id, cost: context.cost,
+        ...(expert ? { account: context.replay?.account || result.strategies?.[0]?.id } : { fold: context.fold }),
+      } : null,
+      arms: context?.run_id && !expert ? arr(result.strategies).map(({id, label}) => ({id, label})) : [],
     } : null;
     document.dispatchEvent(new CustomEvent("khquant:stock-chart-context", { detail }));
   }
@@ -138,7 +157,7 @@
     for (const field of [startInput, endInput, apply]) field.disabled = disabled;
     const canReplay = !sealedChart() && modelAvailable();
     for (const field of [costSelect, ...Object.values(assumptions)]) field.disabled = disabled || !canReplay;
-    replayButton.disabled = disabled || !canReplay;
+    replayButton.disabled = true;
     overlay.disabled = disabled || !arr(local.view?.strategies).some((strategy) => Object.hasOwn(accountNames, strategy.id)
       && (arr(strategy.events).length || arr(strategy.predictions).length || arr(strategy.positions).length));
     apply.textContent = disabled ? "读取中…" : "应用行情区间";
@@ -179,16 +198,25 @@
       const links = [back];
       const run = linked.get("market_run"), model = linked.get("market_model");
       const configured = linked.get("market_source_type") === "run" && validRun(run);
-      if (configured || /^[0-9a-f]{16}$/.test(model || "")) {
+      const legacy = !linked.has("market_source_type") && !model && validRun(linked.get("backtest_run"));
+      if (legacy || configured || /^[0-9a-f]{16}$/.test(model || "")) {
         const report = document.createElement("a");
-        const query = new URLSearchParams(configured ? { rag_run: run } : { rag_model: model, cost: linked.get("cost") || "normal" });
-        if (linked.get("package_id")) query.set("package_id", linked.get("package_id"));
+        const query = new URLSearchParams(legacy ? { run: linked.get("backtest_run") }
+          : configured ? { rag_run: run } : { rag_model: model, cost: linked.get("cost") || "normal" });
+        for (const key of ["account", "date", "cost"]) {
+          const value = linked.get("market_" + key);
+          if (value) query.set(key, value);
+        }
+        for (const key of ["package_id", "report_page", "report_run", "report_account", "report_date"]) {
+          if (linked.get(key)) query.set(key, linked.get(key));
+        }
         report.className = "stock-chart-source-link";
         report.href = `#backtest?${query}`;
-        report.textContent = "查看来源 RAG 回测账本";
+        report.textContent = legacy ? "查看来源回测账本" : "查看来源 RAG 回测账本";
         links.push(report);
       }
-      const note = "从 RAG 市场记录打开。此图展示所选日期内的本地原价；该账户的逐笔成交请查看来源回测账本。";
+      const note = legacy ? "从市场复盘打开。可返回来源回测查看该账户的交易明细。"
+        : "从 RAG 市场记录打开。此图展示所选日期内的本地原价；该账户的逐笔成交请查看来源回测账本。";
       overlayEvidence(note, links);
       if (sourceBar) {
         const description = document.createElement("p"); description.textContent = note;
@@ -221,7 +249,7 @@
     try {
       const catalog = await api("/api/expert/market-runs");
       if (!current()) return;
-      const candidates = arr(catalog.runs).filter((run) => run.origin === "ui" && run.cost === cost
+      const candidates = arr(catalog.runs).filter((run) => run.origin === "ui" && run.kind !== "rag-replay" && run.cost === cost
         && /^[a-z0-9][a-z0-9_.-]{0,127}$/i.test(run.run_id)
         && /^\d{4}-\d{2}-\d{2}$/.test(run.actual_start) && /^\d{4}-\d{2}-\d{2}$/.test(run.actual_end)
         && run.actual_start <= end && start <= run.actual_end);
@@ -301,7 +329,14 @@
     }
     const query = new URLSearchParams({ symbol: local.symbol, ...settings });
     const previous = urlHash();
-    for (const key of ["source_run", "model_version", "backtest_run", "candidate_run", "account", "as_of", "run_id", "fold", "market_return", "market_run", "market_model", "market_source_type", "package_id"]) {
+    if (previous.get("symbol") === local.symbol && (previous.get("research_v2") === "1" || previous.get("study") === "repair")) {
+      query.set("research_v2", "1");
+      for (const key of ["research_run","research_extension","research_tail"]) {
+        if (previous.get(key)) query.set(key, previous.get(key));
+      }
+    }
+    for (const key of ["report_run", "report_date", "report_account", "report_page", "score_metric", "intent_id", "intent_run", "intent_revision", "source_run", "model_version", "backtest_run", "candidate_run", "account", "as_of", "run_id", "fold",
+      "market_return", "market_run", "market_model", "market_source_type", "market_account", "market_date", "market_cost", "package_id"]) {
       if (previous.get(key)) query.set(key, previous.get(key));
     }
     if (local.singleReplay?.id && !sealedChart(query)) query.set("single_replay", local.singleReplay.id);
@@ -311,6 +346,9 @@
   }
 
   function chooseSymbol(symbol, settings = {}) {
+    const origin = ScoreContext.report(urlHash());
+    endInput.max = origin?.date || "";
+    if (origin && (!settings.end || settings.end > origin.date)) settings.end = origin.date;
     $("#stock-chart-market-source").hidden = true;
     local.symbol = symbol.toUpperCase();
     local.filter = "all";
@@ -346,7 +384,17 @@
   }
 
   function resetView(message) {
+    window.StockLab?.clear();
     publishEvidenceContext(null);
+    local.forecast = null;
+    forecastControls();
+    forecastStatus("");
+    forecastHistory.replaceChildren();
+    $("#stock-forecast-history-note").textContent = "";
+    $("#stock-forecast-summary").hidden = true;
+    for (const id of ["stock-research-quality", "stock-research-forecast-table", "stock-research-audit", "stock-research-scenario-note"]) {
+      $("#" + id).replaceChildren();
+    }
     local.events = [];
     local.byId.clear();
     local.activeId = local.activeGroup = "";
@@ -364,7 +412,7 @@
     $("#stock-chart-dates").replaceChildren();
     $("#stock-layer-status").textContent = "";
     $("#stock-research-indicator-readout").textContent = "";
-    for (const field of page.querySelectorAll('[data-research-layer="prediction"], [data-research-layer="band"], [data-research-layer="samples"]')) {
+    for (const field of page.querySelectorAll("#stock-forecast-layers input")) {
       field.disabled = true;
       field.checked = false;
     }
@@ -376,7 +424,8 @@
     renderLedger();
   }
 
-  async function loadView(runReplay = false) {
+  async function loadView(runReplay = null) {
+    if (endInput.max && !endInput.value) endInput.value = endInput.max;
     const request = ++local.viewRequest;
     const query = new URLSearchParams({ symbol: local.symbol });
     if (startInput.value) query.set("start", startInput.value);
@@ -397,6 +446,8 @@
       viewUrl = endpoint("view", Object.fromEntries(query));
     }
     local.loading = true;
+    checkReplay();
+    replayResult.hidden = true;
     local.view = null;
     local.accountWindow = null;
     local.appliedRange = null;
@@ -462,13 +513,16 @@
         return;
       }
       if (!runReplay) {
-        renderLatest(null, "页面仅读取本地行情；点击“运行单股回放”后才会提交模型任务。");
+        renderLatest(null, "点击“运行单股回放”生成策略动作。图表工具栏可单独执行未来预测。");
         return;
       }
       try {
-        await loadStockReplay(request);
+        await loadStockReplay(request, runReplay);
       } catch (error) {
-        if (request === local.viewRequest) showReplayError(error.message, local.singleReplay?.id ? "unavailable" : "failed");
+        if (request === local.viewRequest) {
+          if (local.singleReplay) showReplayError(error.message, local.singleReplay.id ? "unavailable" : "failed");
+          else feedback(error.message);
+        }
       }
     } catch (error) {
       if (request !== local.viewRequest) return;
@@ -478,13 +532,39 @@
       if (request === local.viewRequest) {
         local.loading = false;
         controlsDisabled(false);
+        checkReplay();
+        const last = latestBar();
+        const through = local.view?.research?.bars?.at(-1)?.time;
+        if (!stage.hidden && last && through > last.time) {
+          forecastStatus("区间末尾包含停牌或缺价日，请将结束日期设为最后真实收盘日 " + last.time + " 后再预测。", "failed");
+        } else if (!stage.hidden && last && local.view?.research?.meta?.data_end === last.time) {
+          local.forecast = { symbol: local.symbol, as_of: last.time, close: last.close, request, busy: false, run: null };
+          forecastControls();
+          void readForecastHistory(local.forecast, !sealedChart() && !local.singleReplay);
+        }
         stage.removeAttribute("aria-busy");
         void refreshPortfolioLinks();
       }
     }
   }
 
-  async function loadStockReplay(request) {
+  async function loadStockReplay(request, checked) {
+    const payload = replayPayload();
+    if (checked && (checked.key !== JSON.stringify(payload) ||
+        (local.model.source_run_id && checked.source_run_id !== local.model.source_run_id) ||
+        (local.model.model_version && checked.model_version !== local.model.model_version))) {
+      throw new Error("回放参数或模型已变化，请重新核验。");
+    }
+    local.singleReplay = { id: null, criteria: payload, status: "loading" };
+    replayState("loading", "正在提交独立单股回放。");
+    const job = await submitReplay(payload, checked);
+    if (request !== local.viewRequest) return;
+    local.singleReplay.id = job.job_id;
+    stateToURL();
+    await followSingleReplay(request, job);
+  }
+
+  function replayPayload() {
     const payload = { symbol: local.symbol, ...requestSettings() };
     if (local.pinned) {
       payload.source_run_id = local.model.source_run_id;
@@ -498,17 +578,19 @@
         payload.package_id = link.get("package_id");
       }
     }
-    local.singleReplay = { id: null, criteria: payload, status: "loading" };
-    replayState("loading", "正在提交独立单股回放。");
+    return payload;
+  }
+
+  async function submitReplay(payload, checked) {
     const job = await api("/api/expert/stock-replays", {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
     });
-    if (request !== local.viewRequest) return;
     if (!validRun(job.job_id) || job.kind !== "replay" || job.run_id !== job.job_id) throw new Error("无法核验回放任务编号。");
     if (payload.package_id && payload.package_id !== job.replay_source?.package_id) throw new Error("回放返回的策略包与提交版本不一致。");
-    local.singleReplay.id = job.job_id;
-    stateToURL();
-    await followSingleReplay(request, job);
+    if (["source_run_id", "model_version"].some(key => checked?.[key] && job.replay_source?.[key] !== checked[key])) {
+      throw new Error("回放任务与预检模型不一致，未绑定该任务。请刷新后重试。");
+    }
+    return job;
   }
 
   function replayState(status, message = "") {
@@ -648,21 +730,169 @@
     const chart = window.KHQuantStockResearch.create({
       host: $("#stock-chart-price"),
       onInspect: (bar, forecast, date, frequency) => renderReadout(bar, date, forecast, frequency),
+      onDaySelected: (date) => document.dispatchEvent(new CustomEvent("khquant:stock-day", {
+        detail: { symbol: local.symbol, date },
+      })),
       onRender: positionMarkers,
     });
     local.chart = chart;
     return local.chart;
   }
 
+  document.addEventListener("khquant:score-day", ({detail}) => {
+    if (!openPage() || local.loading || detail.symbol !== local.symbol || stage.hidden) return;
+    if (local.bars.has(detail.date) && local.chart?.state.frequency === "日线") local.chart.locate(detail.date);
+  });
+
   function latestBar() {
     return [...local.bars.values()].findLast((bar) => availableBars(bar));
   }
 
+  function forecastControls() {
+    const current = local.forecast;
+    const pending = !current || current.busy;
+    const preview = document.querySelector('meta[name="khquant-read-only"]')?.content === "true";
+    forecastButton.disabled = pending || preview;
+    forecastButton.textContent = current?.busy ? "预测处理中…" : "执行未来预测";
+    forecastButton.title = preview ? "只读预览，请在 8124 执行" : current?.run ? "重新执行并保留现有预测" : "预测未来五个交易日";
+    $("#stock-forecast-fields").disabled = forecastButton.disabled;
+    forecastHistory.disabled = pending || forecastHistory.options.length < 2;
+  }
+
+  function forecastStatus(message, state = "", progress = null) {
+    const box = $("#stock-forecast-status"), bar = $("#stock-forecast-progress");
+    box.hidden = !message;
+    box.dataset.state = state;
+    $("#stock-forecast-message").textContent = message;
+    bar.hidden = !Number.isFinite(progress);
+    if (!bar.hidden) bar.value = progress;
+  }
+
+  function matchesForecast(context, job) {
+    return validRun(job.run_id) && job.symbol === context.symbol && job.as_of === context.as_of
+      && Number.isFinite(job.close) && Math.abs(job.close - context.close) < 1e-7;
+  }
+
+  async function readForecastHistory(context, restore = false) {
+    const { symbol, as_of, request } = context;
+    const note = $("#stock-forecast-history-note");
+    const ticket = context.historyTicket = Symbol();
+    try {
+      const data = await api(endpoint("forecasts", { symbol, as_of }));
+      if (request !== local.viewRequest || ticket !== context.historyTicket) return;
+      const runs = arr(data.runs).filter((run) => matchesForecast(context, run));
+      const labels = { queued: "已排队", running: "预测中", failed: "执行失败", pass: "质量通过", fail: "质量未通过", unavailable: "不可用" };
+      forecastHistory.replaceChildren(option("", "原图 · 保留加载时的预测状态"));
+      for (const run of runs) {
+        const mode = run.mode === "kronos" ? "Kronos" : "融合";
+        const status = labels[run.quality_status] || labels[run.status] || "已完成";
+        forecastHistory.append(option(run.run_id, `${shortTime(run.created_at)} · ${mode} · ${count(run.parameters?.samples)} 条 · ${status}`));
+      }
+      forecastHistory.value = context.run?.run_id || "";
+      note.textContent = runs.length ? "选择记录即可查看，原始回放与账本保持不变。" : `${symbol} 截至 ${as_of} 暂无独立预测。`;
+      forecastControls();
+      if (restore && !context.busy && !context.run && local.view.research.prediction.status === "not_executed") {
+        const latest = runs.find((run) => ["queued", "running", "completed"].includes(run.status));
+        if (latest) void followForecast(context, latest.run_id);
+      }
+    } catch (error) {
+      if (request === local.viewRequest && ticket === context.historyTicket) note.textContent = "历史读取失败 · " + error.message;
+    }
+  }
+
+  async function followForecast(context, runId, payload) {
+    if (!context || context.busy) return;
+    context.busy = true;
+    context.historyTicket = null;
+    forecastControls();
+    const { symbol, as_of, close, request } = context;
+    forecastStatus(runId ? "正在核对历史预测…" : "正在提交五日预测…", "queued", 0);
+    try {
+      const read = () => api(endpoint("forecast", { run_id: runId }));
+      let job = runId ? await read() : await api("/api/stock-chart/forecast", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ symbol, as_of, close, ...payload }),
+      });
+      const started = performance.now() / 1000 - (job.elapsed || 0);
+      while (request === local.viewRequest) {
+        if (!matchesForecast(context, job) || (runId && job.run_id !== runId)) throw new Error("任务编号、股票、截止日或收盘价不匹配。");
+        runId = job.run_id;
+        const elapsed = job.status === "running" ? Math.max(job.elapsed, performance.now() / 1000 - started) : job.elapsed;
+        const info = [job.device, numeric(elapsed) ? decimals(elapsed, 1) + " 秒" : ""].filter(Boolean);
+        if (job.status === "completed") {
+          const prediction = job.prediction;
+          if (!["pass", "fail"].includes(prediction?.status) || prediction.forecast?.length !== 5) {
+            throw new Error(prediction?.reason || "缺少已核验的五日路径。");
+          }
+          const end = local.view.research.bars?.at(-1)?.time || context.as_of;
+          if (prediction.forecast.some((row, i, rows) => !isoDate.test(row.date) || row.date <= (i ? rows[i - 1].date : end))) {
+            throw new Error("预测日期重复或与历史行情重叠，请核验交易日历。");
+          }
+          // Keep the original chart and any archived replay prediction intact.
+          local.chart.mount({ ...local.view, research: { ...local.view.research, prediction }, forecast_run_id: runId });
+          context.run = job;
+          const mode = prediction.fusion?.status === "available" ? "融合研究" : "Kronos";
+          const status = prediction.status === "pass" ? "质量通过" : "质量未通过，仅展示采样情景";
+          const origin = !payload ? "已恢复" : "已完成";
+          forecastStatus([`${origin}${mode}`, status, ...info].join(" · "), prediction.status === "pass" ? "completed" : "failed");
+          break;
+        }
+        if (!["queued", "running"].includes(job.status)) throw new Error(job.message || "预测任务未完成。");
+        const progress = Math.min(100, Math.max(0, Number(job.progress) || 0));
+        forecastStatus([job.message || "正在预测", progress + "%", ...info].join(" · "), job.status, progress);
+        await new Promise((resolve) => setTimeout(resolve, 1200));
+        if (request !== local.viewRequest) return;
+        job = await read();
+      }
+    } catch (error) {
+      if (request === local.viewRequest) forecastStatus("预测未更新 · " + error.message, "failed");
+    } finally {
+      if (request === local.viewRequest) {
+        context.busy = false;
+        forecastControls();
+        void readForecastHistory(context);
+      }
+    }
+  }
+
+  forecastSettings.addEventListener("click", () => {
+    forecastForm.hidden = !forecastForm.hidden;
+    forecastSettings.setAttribute("aria-expanded", String(!forecastForm.hidden));
+    if (!forecastForm.hidden && local.forecast && !local.forecast.busy) void readForecastHistory(local.forecast);
+  });
+  forecastHistory.addEventListener("change", () => {
+    if (forecastHistory.value) void followForecast(local.forecast, forecastHistory.value);
+    else {
+      local.forecast.run = null;
+      local.chart.mount(local.view);
+      forecastStatus("");
+      forecastControls();
+    }
+  });
+  forecastButton.addEventListener("click", () => {
+    for (const name of ["temperature", "top_p"]) {
+      const input = forecastForm.elements.namedItem(name);
+      input.setCustomValidity(input.valueAsNumber <= 0 ? "请输入大于零的数值。" : "");
+    }
+    if (!forecastForm.checkValidity()) {
+      if (forecastForm.hidden) forecastSettings.click();
+      forecastForm.reportValidity();
+      return;
+    }
+    const payload = Object.fromEntries(new FormData(forecastForm));
+    for (const name of ["lookback", "samples", "temperature", "top_p", "seed"]) payload[name] = Number(payload[name]);
+    void followForecast(local.forecast, null, payload);
+  });
+  forecastForm.addEventListener("submit", (event) => { event.preventDefault(); forecastButton.click(); });
+
   function renderReadout(bar, date = "", forecast = null, frequency = "日线") {
+    window.StockLab?.cursor(forecast || frequency !== "日线" ? null : dateText(bar?.time || date));
     const readout = $("#stock-chart-readout");
     if (forecast) {
-      readout.innerHTML = metricItems([["预测交易日", date], ["P10 收盘", decimals(forecast.close_p10, 2)],
-        ["中位收盘", decimals(forecast.close, 2)], ["P90 收盘", decimals(forecast.close_p90, 2)],
+      const fused = local.chart?.state.fusion.find((row) => row.date === date);
+      const range = (row) => ["close_p10", "close", "close_p90"].map((key) => decimals(row[key], 2)).join(" / ");
+      readout.innerHTML = metricItems([["预测交易日", date], ["Kronos P10 / P50 / P90", range(forecast)],
+        ...(fused ? [["融合 P10 / P50 / P90", range(fused)]] : []),
         ["模型中位量", count(forecast.volume)], ["性质", "冻结模型情景 · 非实际成交"]]);
       return;
     }
@@ -744,6 +974,7 @@
     renderCoverage();
     renderEvents();
     publishEvidenceContext(result);
+    window.StockLab?.show(result.symbol || local.symbol, context, local.appliedRange, observed);
   }
 
   function renderCoverage() {
@@ -1060,6 +1291,12 @@
 
   function selectMatched(symbol) {
     const settings = Object.fromEntries(urlHash());
+    if (symbol.toUpperCase() !== local.symbol && settings.report_page === "intent") {
+      const target = new URLSearchParams({symbol: symbol.toUpperCase(), cost: costSelect.value});
+      for (const key of ["start", "end"]) if (settings[key]) target.set(key, settings[key]);
+      location.hash = "#stock-chart?" + target;
+      return;
+    }
     if (symbol.toUpperCase() !== local.symbol) delete settings.single_replay;
     return chooseSymbol(symbol, settings);
   }
@@ -1110,8 +1347,105 @@
   document.addEventListener("click", (event) => {
     if (!event.target.closest(".stock-chart-search")) closeSuggestions();
   });
-  for (const input of [startInput, endInput]) input.addEventListener("input", renderRangeNote);
-  costSelect.addEventListener("change", () => { if (!local.loading) void refreshPortfolioLinks(); });
+  // A single-stock replay can have a shorter calendar than both the price chart and V2.
+  let replayTicket = 0, replayTimer, checkedReplay, suggestion;
+  function checkReplay(range = null, delay = 0) {
+    clearTimeout(replayTimer);
+    const ticket = ++replayTicket;
+    checkedReplay = suggestion = null;
+    replayButton.disabled = true;
+    replaySuggest.hidden = replayRetry.hidden = true;
+    replayCoverage.textContent = "";
+    if (!replaySettings.open || local.loading || !openPage() || !local.view || sealedChart() || !modelAvailable()) return;
+    if (!form.checkValidity() || endInput.value < startInput.value) {
+      replayCoverage.textContent = "请核对回放日期、资金和费用。";
+      return;
+    }
+    replayCoverage.textContent = "正在核验单股回放区间…";
+    replayTimer = setTimeout(async () => {
+      try {
+        const payload = replayPayload();
+        const key = JSON.stringify(payload);
+        if (range) Object.assign(payload, range);
+        const result = await api("/api/expert/replay-preflight", {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+        });
+        if (ticket !== replayTicket) return;
+        const { source_run_id, model_version, requested, supported, suggestion: proposed } = result;
+        if (requested?.start !== payload.start || requested?.end !== payload.end ||
+            (local.model.source_run_id && source_run_id !== local.model.source_run_id) ||
+            (local.model.model_version && model_version !== local.model.model_version)) {
+          throw new Error("模型或核验区间已变化，请刷新后重新核验。");
+        }
+        const span = supported ? `可回放范围 ${supported.start} 至 ${supported.end}。` : "";
+        if (result.status !== "ready") {
+          replayCoverage.textContent = span + (result.message || "该区间不可回放。");
+          if (proposed && proposed.start >= payload.start && proposed.start <= proposed.end && proposed.end <= payload.end
+              && (proposed.start !== payload.start || proposed.end !== payload.end)) {
+            suggestion = {start: proposed.start, end: proposed.end};
+            replaySuggest.textContent = `使用可回放区间 ${proposed.start} 至 ${proposed.end}`;
+            replaySuggest.hidden = false;
+          }
+          return;
+        }
+        const separate = Boolean(range) || payload.start !== local.appliedRange?.start || payload.end !== local.appliedRange?.end;
+        checkedReplay = {key, payload, source_run_id, model_version, separate};
+        replayCoverage.textContent = span +
+          (separate ? `仅回放 ${payload.start} 至 ${payload.end}，主图和 V2 评分区间不变。` : "") +
+          (readOnlyPreview ? "预览只读。" : "");
+        replayButton.disabled = readOnlyPreview;
+      } catch (error) {
+        if (ticket !== replayTicket) return;
+        replayCoverage.textContent = "回放预检未通过。" + error.message;
+        replayRetry.hidden = false;
+      }
+    }, delay);
+  }
+
+  async function submitSeparate(checked) {
+    const request = local.viewRequest;
+    const payload = checked.payload;
+    local.loading = true;
+    controlsDisabled(true);
+    checkReplay();
+    replayCoverage.textContent = "正在提交独立区间回放…";
+    replayResult.hidden = true;
+    try {
+      const job = await submitReplay(payload, checked);
+      if (request !== local.viewRequest) return;
+      const query = urlHash();
+      for (const key of accountFields) query.delete(key);
+      for (const [key, value] of Object.entries(payload)) query.set(key === "source_run_id" ? "source_run" : key, value);
+      query.set("single_replay", job.job_id);
+      replayResult.href = "#stock-chart?" + query;
+      replayResult.textContent = `查看独立回放进度与账本 · ${payload.start} 至 ${payload.end} →`;
+      replayResult.hidden = false;
+      replayCoverage.textContent = "已提交。主图和 V2 评分区间保持不变。";
+    } catch (error) {
+      if (request !== local.viewRequest) return;
+      replayCoverage.textContent = error.message;
+      replayRetry.hidden = false;
+    } finally {
+      if (request === local.viewRequest) {
+        local.loading = false;
+        controlsDisabled(false);
+      }
+    }
+  }
+
+  replaySettings.addEventListener("toggle", () => checkReplay());
+  replaySuggest.addEventListener("click", () => checkReplay(suggestion));
+  replayRetry.addEventListener("click", () => checkReplay());
+  for (const input of [startInput, endInput, ...Object.values(assumptions)]) input.addEventListener("input", () => {
+    replayResult.hidden = true;
+    renderRangeNote();
+    checkReplay(null, 250);
+  });
+  costSelect.addEventListener("change", () => {
+    replayResult.hidden = true;
+    checkReplay();
+    if (!local.loading) void refreshPortfolioLinks();
+  });
 
   function applyRange(runReplay) {
     if (local.loading || !startInput.reportValidity() || !endInput.reportValidity() || (runReplay && !form.reportValidity())) return;
@@ -1138,7 +1472,10 @@
     applyRange(false);
   });
   replayButton.addEventListener("click", () => {
-    if (!replayButton.disabled) applyRange(true);
+    if (replayButton.disabled || !checkedReplay || local.loading || !form.reportValidity()) return;
+    if (checkedReplay.key !== JSON.stringify(replayPayload())) return checkReplay();
+    if (checkedReplay.separate) void submitSeparate(checkedReplay);
+    else applyRange(checkedReplay);
   });
   overlay.addEventListener("change", () => {
     if (local.view) {
@@ -1168,7 +1505,8 @@
   });
   $("#stock-research-export").addEventListener("click", () => {
     if (!local.view) return;
-    const payload = { ...local.view, exported_at: new Date().toISOString(), export_scope: "actual_bars_derived_research_frozen_scenarios_and_ledger" };
+    const payload = { ...local.view, ...(local.forecast?.run ? { independent_forecast: local.forecast.run } : {}),
+      exported_at: new Date().toISOString(), export_scope: "actual_bars_derived_research_frozen_scenarios_and_ledger" };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
@@ -1187,6 +1525,7 @@
     if (!openPage() || requestedPage() === "workspace") {
       ++local.viewRequest;
       ++local.searchRequest;
+      checkReplay();
       return;
     }
     const query = urlHash();

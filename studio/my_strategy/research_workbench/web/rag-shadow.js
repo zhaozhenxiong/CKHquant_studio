@@ -63,15 +63,20 @@
     const observed = count(value.prospective_sessions);
     const required = count(value.required_sessions);
     const sources = value.attempt?.source_readiness?.verified_through;
-    headline.textContent = ["影子运行", statusLabels[value.status] || "状态待核验", string(value.message)]
+    headline.textContent = ["影子运行", statusLabels[value.status] || "状态待核验", string(value.message),
+      validDate(value.observation?.first_session) ? `独立观察自 ${value.observation.first_session} 起，原缺口不补记。` : string(value.recovery)]
       .filter(Boolean).join(" · ");
     metadata.innerHTML = fields([
       ["候选股票池", Number.isSafeInteger(value.scope_count) ? `${count(value.scope_count)} 只` : ""],
       ["前瞻验收", `${observed} / ${required} 个交易日`],
+      ...(validDate(value.observation?.first_session) ? [["独立影子采集日", count(value.engineering_shadow_days)]] : []),
+      ...(value.accounting_review ? [["公司行动对账", { verified: "独立复核通过", blocked: "待核验", waiting: "待结算" }[value.accounting_review.status]]] : []),
       ["行情日期", string(value.data_date)],
       ["索引日期", string(value.index_date)],
       ...(sources ? [["复权核验截至", string(sources.hfq)], ["成交参考核验截至", string(sources.execution_reference)]] : []),
-      ["最新影子信号日", string(value.as_of)],
+      ["最近尝试", string(value.attempt?.as_of)],
+      ...(value.first_missing ? [["最后核验", string(value.last_verified)], ["首个缺口", string(value.first_missing)]]
+        : [["最新影子信号日", string(value.as_of)]]),
       ["候选编号", string(value.candidate_id)],
       ["模型版本", string(value.model_version)],
       ["RAG 修订版本", string(value.index_revision)],
@@ -105,7 +110,8 @@
     const reason = string(value.reason) || string(value.message);
     const ledger = safeLink(value.ledger_url, ["/api/rag-shadow/ledger"]);
     const ledgerDate = validDate(value.ledger_as_of) ? ` ${value.ledger_as_of}` : "";
-    const accounting = value.accounting?.status === "blocked" ? "公司行动证据缺失或权益待对账" : "";
+    const accounting = string(value.accounting_review?.message)
+      || (value.accounting?.status === "blocked" ? "公司行动证据缺失或权益待对账" : "");
     const ledgerMarkup = ledger ? `<p><a href="${h(ledger)}" target="_blank" rel="noopener">查看模拟成交账本${h(ledgerDate)}</a></p>` : "";
     if (value.status !== "ready") {
       setFeedback(`${prefix} · ${reason || statusLabels[value.status] || "暂无评分"}`);
@@ -138,9 +144,9 @@
         ["相对收益 Q10", pct(relative.q10)], ["相对收益 Q50", pct(relative.q50)], ["相对收益 Q90", pct(relative.q90)],
         ["绝对收益 Q50", pct(absolute.q50)],
         ...(nextOpen ? [["下一模拟开盘", nextOpen], ["当日订单意图", intents || "无"]] : []),
-        ...(accounting ? [["账本状态", accounting]] : []),
         ...versions,
       ])}</dl>
+      ${accounting ? `<p><strong>账本状态</strong> · ${h(accounting)}</p>` : ""}
       ${reason ? `<p>${h(reason)}</p>` : ""}
       ${items.length ? `<details><summary>历史近邻（${items.length} 条）</summary>
         <ul class="stock-evidence-list">${items.map(renderNeighbor).join("")}</ul></details>` : ""}
@@ -192,9 +198,22 @@
       const forward = value.forward ?? {};
       const days = count(value.qualified_forward_sessions);
       const winner = string(value.promotion?.winner) || string(forward.winner);
-      const lifecycle = value.official === true ? "正式策略" : value.status === "research_only" ? "净收益未超过基线"
+      const lifecycle = value.status === "blocked" ? "融合版本核验未通过" : value.official === true ? "正式策略" : value.status === "research_only" ? "净收益未超过基线"
         : value.status === "ready_for_promotion" ? "达到晋升标准" : value.status === "fallback" ? "已回退到 68/32" : "待登记";
-      fusionStatus.textContent = [lifecycle, winner, `前瞻观察 ${days} 日`,
+      const interrupted = ["blocked", "missing_session"].includes(forward.status);
+      const study = value.observation;
+      fusionStatus.textContent = [lifecycle, winner, interrupted ? "独立前瞻中断" : `前瞻观察 ${days} 日`,
+        interrupted && (validDate(forward.as_of) ? `最后核验 ${forward.as_of}` : "暂无可核验前瞻日"),
+        validDate(value.attempt_day) && `最近尝试 ${value.attempt_day}`,
+        validDate(value.scheduled_first_session) && `原定首日 ${value.scheduled_first_session}`,
+        forward.status === "missing_session" && validDate(forward.next_session) && `首个缺口 ${forward.next_session}`,
+        string(forward.reason), Array.isArray(value.changed_methods) && value.changed_methods.join("、"),
+        !study && string(value.recovery),
+        study && (study.status === "blocked" ? "新观察暂停，请核对冻结证据" :
+          `独立研究 ${string(study.winner)} · 自 ${string(study.first_session)} 起 · 已核验 ${count(study.prospective_sessions)} / ${count(study.required_sessions)} 日`),
+        study?.status === "missing_session" && `独立研究缺少 ${string(study.next_session)}`,
+        study?.last_attempt?.status === "abstain" && (!study.as_of || study.last_attempt.as_of > study.as_of) && string(study.last_attempt.reason),
+        study?.calendar_warning && `日历截至 ${string(study.calendar_last_session)}，待续期`,
         validDate(forward.first_session) && `首日 ${forward.first_session}`,
         forward.calendar_warning && validDate(forward.calendar_last_session) && `已核验日历截至 ${forward.calendar_last_session}`]
         .filter(Boolean).join(" · ");
@@ -204,8 +223,8 @@
         fusionReport.hidden = false;
       }
       fusionSignal.hidden = value.official !== true;
-    } catch {
-      if (statusRequest === request) fusionStatus.textContent = "融合状态暂时无法读取。";
+    } catch (error) {
+      if (statusRequest === request) fusionStatus.textContent = string(error.message) || "融合状态暂时无法读取。";
     }
   }
 

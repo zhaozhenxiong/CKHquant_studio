@@ -1,0 +1,70 @@
+.v3-context {min-width:0; margin:0 0 14px; font-variant-numeric:tabular-nums}
+.v3-panel, .v3-drawer, .v3-foot, #av-lab {min-width:0; max-width:100%; overflow-wrap:anywhere}
+.v3-panel {overflow:hidden;padding-bottom:14px}
+.v3-panel > :is(.v3-weights,.v3-note,.v3-footer,.v3-drawer) {margin-inline:clamp(10px,2cqw,20px)}
+.v3-panel > .v3-weights {margin-top:12px}
+.v3-panel > .v3-note:first-child {margin-top:14px}
+.v3-panel > .v3-drawer:first-child {border-top:0}
+#av-lab > details {padding:12px 18px;background:var(--surface);border:1px solid var(--rule);border-radius:8px}
+#av-lab > details > summary {font-size:16px}
+#av-lab button[type=submit] {margin-top:10px}
+#av-lab form {padding-inline:0}
+#av-lab #v3-experiment {scroll-margin-top:64px}
+@media(max-width:540px) {
+ #av-lab .v3-fields {grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
+ #av-lab > details {padding:12px}
+ #page-expert .expert-tabs {justify-content:flex-start;column-gap:14px}
+}
+#av-lab [data-result] {min-width:0}
+.v3-panel .panel-head, .v3-footer, .v3-brief, .v3-actions {display:flex; align-items:center; flex-wrap:wrap; gap:8px 15px}
+.v3-panel .panel-head {justify-content:space-between; margin:0 0 12px}
+.v3-panel .panel-head small, .v3-note, .v3-drawer p, .v3-footer, .v3-brief {color:var(--muted);font-size:13px;line-height:1.65}
+.v3-actions {flex-wrap:nowrap}
+.v3-footer {margin-top:10px}
+.v3-footer > span, .v3-brief > span {flex:1 1 210px}
+.v3-brief {background:var(--surface);border-left:3px solid var(--teal);padding:9px 14px}
+.v3-brief strong {color:var(--ink)}
+.v3-note {margin:10px 0 0}
+.v3-panel .table-scroll {margin-bottom:8px}
+.v3-drawer + .panel-head, .v3-panel .table-scroll + .panel-head {margin-top:22px}
+.v3-drawer {margin:8px 0 0;padding:8px 0 2px;border-top:1px solid var(--rule)}
+.v3-drawer summary {font-size:14px;font-weight:650;line-height:1.8;cursor:pointer;color:var(--teal)}
+.v3-drawer[open] summary {margin-bottom:12px}
+.v3-weights {line-height:1.4}
+.v3-compare {display:grid;grid-template-columns:minmax(122px,1fr) minmax(100px,2.2fr) repeat(5,minmax(75px,.85fr));gap:6px 12px;align-items:center;padding:11px 0;font-size:14px;border-bottom:1px solid var(--rule)}
+.v3-compare > span {text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
+.v3-compare > span small {display:none}
+.v3-compare > b {font-weight:650}
+.v3-caption {font-size:12px;color:var(--muted);padding:3px 0 8px}
+.v3-caption > small {font-size:12px}
+.v3-caption i {display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:5px}
+.v3-band {display:flex;overflow:hidden;height:10px;border-radius:4px;background:var(--rule)}
+.v3-band i + i {border-left:1px solid var(--surface)}
+.v3-band i[style="width:0%"] {display:none}
+.v3-c0 {background:#547fd0}
+.v3-c1 {background:#158578}
+.v3-c2 {background:#d19b3f}
+.v3-c3 {background:#9074bc}
+.v3-c4 {background:#768897}
+.v3-context :focus-visible,#av-lab :focus-visible {outline:2px solid var(--teal);outline-offset:3px}
+#page-expert .expert-tabs {display:flex;flex-wrap:wrap;gap:3px 18px}
+#page-expert .expert-tabs > a {white-space:nowrap}
+#page-adaptive .av-menu {flex-wrap:wrap}
+#page-adaptive .v3-drawer .table-scroll {margin-top:8px}
+#av-lab .v3-fields {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(150px,100%),1fr));gap:14px;margin:12px 0}
+#av-lab label {display:grid;gap:6px;min-width:0;color:var(--muted);font-size:13px}
+#av-lab :is(input,select) {min-width:0;width:100%;padding:8px;font:inherit;color:var(--ink);background:var(--surface);border:1px solid var(--rule);border-radius:5px}
+#av-lab .v3-lab-status {margin:10px 0;color:var(--teal)}
+#av-lab [role=alert] {color:var(--danger)}
+#av-lab svg {display:block;height:160px;width:100%;margin:10px 0}
+#av-lab fieldset {border:0;padding:0;margin:0;min-width:0}
+#av-lab legend {font-size:14px;font-weight:600;padding-top:10px}
+.v3-context,.v3-panel,.v3-weights,.v3-drawer {container-type:inline-size}
+@container (max-width:740px) {
+ .v3-compare {grid-template-columns:repeat(5,minmax(0,1fr));font-size:clamp(10px,3.4cqw,14px);gap:5px 2px}
+ .v3-caption {display:none}
+ .v3-compare > b {grid-column:1/3;font-size:13px}
+ .v3-band {grid-column:3/-1}
+ .v3-compare > span {text-align:left}
+ .v3-compare > span small {display:block;font-size:clamp(10px,3cqw,12px);color:var(--muted);margin:5px 0}
+}

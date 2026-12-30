@@ -1302,6 +1302,9 @@ def main() -> None:
     parser.add_argument("--matched-fit", action="store_true", help="采用外折同口径的折内 GPU 网格和早停")
     parser.add_argument("--reprice-run-id", help="校验并复用同范围归档预测，只重算成交和验收")
     args = parser.parse_args()
+    from my_strategy.cli import require_legacy_command
+
+    require_legacy_command()
     if args.matched_fit and not args.full:
         parser.error("--matched-fit requires --full")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")

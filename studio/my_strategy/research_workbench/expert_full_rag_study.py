@@ -262,13 +262,41 @@ class Replay:
                 "fallback_stock_days": len(candidates) - int(rag_count),
                 "eligible_stocks": candidates["stock"].nunique(), "roster_stocks": len(tape.roster)}
 
+    @staticmethod
+    def _native_ranks(tape: Tape, record: dict) -> tuple[pd.Series, dict]:
+        """Bind the native incumbent to the exact development tape used for the finalist."""
+        from . import expert_full_rag_historical_inputs as historical
+
+        tables, proof = historical.load(record, tape.sessions)
+        for left, right, label in ((tape.frame, "market", "行情"), (tape.status, "status", "交易状态"),
+                                   (tape.scores, "selected", "候选评分")):
+            historical._equal(left, tables[right], label, KEYS)
+        historical._equal(tape.benchmark.rename_axis("date").reset_index(),
+                          tables["benchmark"][["date", "daily_return"]], "基准", ["date"])
+        ranks = tape.frame[KEYS].join(tables["baseline"].set_index(KEYS)[["knn_rank", "multimodal_rank"]],
+                                     on=KEYS, validate="one_to_one")
+        knn = record["incumbent"]["params"]["knn_weight_pct"]
+        return panel.blend(ranks, tape.rag, knn_weight_pct=knn, rag_weight_pct=0, fixed_expert_mix=True), proof
+
     def summary(self, periods: tuple[str, ...], params: dict, cost: str,
-                *, archive: tuple[Path, str] | None = None) -> dict:
-        choice = replace(BASE_PORTFOLIO, **{name: params[name] for name in PARAMS})
+                *, archive: tuple[Path, str] | None = None, development_daily: list | None = None,
+                native_record: dict | None = None) -> dict:
+        if (development_daily is not None or native_record is not None) and periods != DEVELOPMENT:
+            raise ValueError("多目标选优和现任同窗比较只能使用两段开发窗口。")
+        if native_record is not None:
+            prior = native_record["incumbent"]
+            if params != prior["params"] or params["rag_weight_pct"] != 0 or cost != "double":
+                raise ValueError("原生现任配方或比较成本不符。")
+            choice = execution.Strategy(**prior["portfolio"])
+        else:
+            choice = replace(BASE_PORTFOLIO, **{name: params[name] for name in PARAMS})
         metrics, files = {}, []
         for name in periods:
             tape = self.tapes(name)
-            scores = self.scores(name, params["knn_weight_pct"], params["rag_weight_pct"])
+            if native_record is not None:
+                scores, proof = self._native_ranks(tape, native_record)
+            else:
+                scores = self.scores(name, params["knn_weight_pct"], params["rag_weight_pct"])
             result = execution.simulate(
                 tape.frame, scores, tape.sessions, tape.benchmark, run_id=self.run_id, strategy=choice,
                 cost_multiplier=COSTS[cost], initial_cash=self.cash, base_cost_model=self.cost,
@@ -278,6 +306,13 @@ class Replay:
             if any(not isfinite(row[key]) for key in ("total_return", "benchmark_return", "max_drawdown", "mean_daily_turnover")):
                 raise ValueError(f"{name} 的收益、基准或风险指标无法核验。")
             row["sessions"] = len(tape.sessions)
+            if native_record is not None:
+                row["input_evidence"] = proof
+            if development_daily is not None:
+                daily = result["daily"][["net_return", "benchmark", "turnover"]].copy()
+                daily["baseline"] = daily.benchmark.pct_change(fill_method=None).fillna(0)
+                daily["regime"] = np.sign(daily.benchmark.pct_change(20, fill_method=None).shift())
+                development_daily.append(daily)
             if archive:
                 root, arm = archive
                 row["verification"] = _verify_ledger(result, tape.sessions, initial_cash=self.cash)

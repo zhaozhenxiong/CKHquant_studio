@@ -29,12 +29,42 @@ def evidence_key(day: str) -> str | None:
                         **({"retraining": source} if source else {})})
 
 
+class TrainingPending(ValueError):
+    """A new candidate must wait for the paired training receipt."""
+
+
+def training_wait(day: str, automatic: bool) -> str | None:
+    """Check only new searches. An already frozen confirmation uses its original pair."""
+    from . import expert_retraining
+
+    trained = expert_retraining._read()
+    state = trained.get("state", "idle")
+    if state not in {"idle", "completed"}:
+        if state == "blocked":
+            return "完整重训已阻塞，处理训练失败后再生成候选。"
+        return "等待本轮普通、趋势专家重训及同快照 RAG 评分全部完成。"
+    if state == "idle" and not automatic:
+        return None
+    through = trained.get("completed_through")
+    if not through or through > day or (automatic and expert_retraining._due(day, trained, False)):
+        return "等待目标交易日对应的完整重训，暂停生成新候选。"
+    if not trained.get("snapshot_id") or any(
+        not (trained.get("panels") or {}).get(mode) or not (trained.get("jobs") or {}).get(mode)
+        or trained["jobs"][mode] != (trained.get("source_pair") or {}).get(f"{mode}_run_id")
+        for mode in ("standard", "trend")
+    ):
+        return "完整重训的快照、训练对或 RAG 评分记录不完整，暂停生成新候选。"
+    return None
+
+
 def sources() -> dict:
     """Pick the latest verified standard/trend pair with the same full-pool development dates."""
     from . import expert_retraining
 
     trained = expert_retraining._read()
     pair = trained.get("source_pair") if trained.get("state") == "completed" else None
+    if not pair and trained.get("state", "idle") != "idle":
+        raise TrainingPending("等待完整重训和评分完成，禁止使用旧训练对。")
     if pair:
         ids = dict.fromkeys(pair[key] for key in ("standard_run_id", "trend_run_id"))
     else:
@@ -65,19 +95,37 @@ def sources() -> dict:
                       for key in ("scope", "windows", "comparison"))), None)
         if match is None:
             continue
-        return {"standard_run_id": standard["source_run_id"], "trend_run_id": match["source_run_id"]}
+        result = {"standard_run_id": standard["source_run_id"], "trend_run_id": match["source_run_id"]}
+        if pair and result != pair:
+            raise ValueError("自动重训普通、趋势专家的来源与训练记录不一致。")
+        if pair and trained.get("panels"):
+            reports = {}
+            for mode, source in (("standard", standard), ("trend", match)):
+                report = panel.metadata(trained["panels"][mode])
+                if (any(report[key] != source[key] for key in ("mode", "source_run_id", "source_sha256", "windows"))
+                        or report["end"] != trained["completed_through"]):
+                    raise ValueError("自动重训 RAG 评分与封存训练来源不一致。")
+                reports[mode] = report
+            revision = reports["standard"]["index_revision"]
+            if not revision or revision != reports["trend"]["index_revision"]:
+                raise ValueError("自动重训 RAG 评分使用了不同索引。")
+            # Between fits the index advances. Only pin panels that are still current.
+            if revision == panel.index_revision():
+                result.update({f"{mode}_panel_id": row["run_id"] for mode, row in reports.items()})
+        return result
     raise ValueError("尚无股票池和开发交易日一致的全量普通与 SuperTrend 样本外模型。")
 
 
-def prepare(run_id: str, day: str) -> dict:
+def prepare(run_id: str, day: str, *, direct: bool = False) -> dict:
     from . import expert_full_rag_round
 
     trials = int(os.environ.get("KHQUANT_RAG_TRIALS", expert_full_rag_round.DEFAULT_TRIALS))
-    record = expert_full_rag_round.prepare(run_id=run_id, as_of_date=day, trials=trials, **sources())
+    record = expert_full_rag_round.prepare(run_id=run_id, as_of_date=day, trials=trials,
+                                           **({"direct": True} if direct else {}), **sources())
     try:
         _prepare_rehearsal(record, day)
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, AssertionError, latent_api.RouteError):
-        LOG.exception("自动训练候选的历史回测准备失败。独立确认仍可继续。")
+        LOG.exception("自动训练候选的历史回测准备失败，等待回放核验。")
     return record
 
 
@@ -126,6 +174,10 @@ def advance(run_id: str, day: str) -> dict:
 
 def consider(run_id: str, *, enabled: bool | Callable[[], bool]) -> dict:
     from my_strategy.model_registry import expert_full_rag_release, strategy_lifecycle
+    from . import direct_release
+
+    if direct_release.enabled():
+        return {"state": "observation_only", "reason": "已启用研究第一名接管，旧轮独立确认仅留作观察。"}
 
     if strategy_lifecycle.resolve("production"):
         from . import expert_lifecycle

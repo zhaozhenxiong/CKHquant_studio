@@ -69,6 +69,7 @@ def test_get_status_is_read_only_and_returns_target_without_job(jobs, monkeypatc
     assert response.payload["target_date"] == "2026-11-23"
     assert response.payload["update_after_hour"] == 17
     assert response.payload["job"] is None
+    assert {"flexible", "allocation"} <= response.payload["research_jobs"].keys()
     assert response.payload["research_snapshot_date"] == "2026-11-20"
     assert response.payload["benchmark_quality"]["status"] == "unavailable"
     assert not jobs.exists()
@@ -253,6 +254,23 @@ def test_scheduler_uses_verified_manual_receipt(jobs):
     assert data_api._submit(scheduled_at=datetime.fromisoformat("2026-11-23T15:30:00+08:00")) is None
 
 
+def test_resume_requires_a_boolean_and_uses_reconciled_partial_receipt(jobs, monkeypatch):
+    assert _post("/api/data/updates", {"resume": 1}).status == 400
+    assert _post("/api/data/updates", {"resume": True, "job_id": "foreign"}).status == 400
+    data_api._save({"job_id": "partial-bars", "kind": "data_update", "status": "partial",
+                    "target_date": "2026-11-23", "created_at": "2026-11-23T15:00:00+08:00",
+                    "result": {"raw_status": "partial", "pipeline_status": "completed",
+                               "coverage": {"passed": True}}})
+    commands = []
+    monkeypatch.setattr(data_api.market_update, "_recheck_partial", lambda _: {"passed": True})
+    monkeypatch.setattr(data_api, "make_run_id", lambda *args: "reconciled")
+    monkeypatch.setattr(data_api.subprocess, "Popen",
+                        lambda command, **kw: commands.append(command) or SimpleNamespace(pid=os.getpid()))
+    monkeypatch.setattr(data_api, "Thread", lambda **kw: SimpleNamespace(start=lambda: None))
+    assert _post("/api/data/updates", {"resume": True}).status == 202
+    assert commands[0][-2:] == ["--resume-job-id", "partial-bars"]
+
+
 def test_scheduler_waits_for_market_worker_after_terminal_partial_receipt(jobs, monkeypatch):
     root = data_api.market_update.result_directory()
     root.mkdir(parents=True)
@@ -345,6 +363,92 @@ def test_scheduler_rechecks_derived_data_when_completed_receipt_input_revision_c
     assert data_api._scheduled_due([receipt], "2026-11-23", moment)
 
 
+@pytest.mark.parametrize("change", [None, "calendar", "raw_db", "benchmark"])
+def test_manual_repeat_reuses_only_trusted_market_receipts(jobs, monkeypatch, change):
+    revision = {"raw_db": 1, "benchmark": 1, "calendar": 1}
+    data_api._save({"job_id": "verified", "kind": "data_update", "status": "completed",
+                    "target_date": "2026-11-23", "created_at": "2026-11-23T15:00:00+08:00",
+                    "result": {"raw_status": "completed", "pipeline_status": "completed",
+                               "coverage": {"passed": True}, "local_tail_inputs": revision}})
+    if change:
+        revision[change] = 2
+    commands = []
+    monkeypatch.setattr(data_api.market_update, "input_revision", lambda: revision)
+    monkeypatch.setattr(data_api, "make_run_id", lambda *a: "manual")
+    monkeypatch.setattr(data_api.subprocess, "Popen",
+                        lambda cmd, **kw: commands.append(cmd) or SimpleNamespace(pid=os.getpid()))
+    monkeypatch.setattr(data_api, "Thread", lambda **kw: SimpleNamespace(start=lambda: None))
+    assert _post("/api/data/updates").status == 202
+    assert (commands[0][-2:] == ["--resume-job-id", "verified"]) == (change in {None, "calendar"})
+
+
+def test_manual_recovery_queues_daily_without_a_market_worker(jobs, monkeypatch):
+    from my_strategy.research_workbench import daily_report
+    data_api._save({"job_id": "verified", "kind": "data_update", "status": "completed",
+                    "target_date": "2026-11-23", "created_at": "2026-11-23T15:00:00+08:00",
+                    "result": {"raw_status": "completed", "pipeline_status": "completed",
+                               "coverage": {"passed": True}}})
+    monkeypatch.setattr(daily_report, "request_retry", lambda target: target == "2026-11-23")
+    monkeypatch.setattr(data_api.subprocess, "Popen", lambda *a, **kw: pytest.fail("market worker launched"))
+    response = _post("/api/data/updates", {"resume": True})
+    assert response.status == 202 and response.payload["daily_retry_requested"]
+
+
+def test_scheduler_recovers_legacy_deferred_index_after_late_tail(jobs, monkeypatch):
+    day = "2026-11-23"
+    for i, stamp in enumerate(("15:00", "15:10", "15:20", "17:31")):
+        ready = i == 3
+        stages = {"tail": {"status": "completed" if ready else "failed"},
+                  "evidence": {"status": "failed", "deferred": ready,
+                               "message": "暂不自动重试" if ready else "复权未覆盖目标日"}}
+        data_api._save(dict(job_id=f"legacy-{i}", target_date=day, kind="data_update", status="partial",
+                            origin="scheduled", created_at=f"{day}T{stamp}:00+08:00",
+                            result=dict(raw_status="completed", pipeline_status="partial",
+                                        coverage={"passed": True}, pipeline=stages)))
+    receipts = data_api._jobs()
+    early = data_api._retry_plan(receipts[1:], day)
+    assert early["evidence"]["attempts"] == 0 and early["evidence"]["next_retry_at"] is None
+    assert early["tail"]["next_retry_at"] == day + "T15:50:00+08:00"
+    plan = data_api._retry_plan(receipts, day)
+    assert plan["evidence"]["attempts"] == 0
+    assert plan["evidence"]["next_retry_at"] == day + "T17:31:00+08:00"
+    assert "已核验" in plan["evidence"]["last_error"]
+    commands = []
+    monkeypatch.setattr(data_api, "make_run_id", lambda *a: "recover-index")
+    monkeypatch.setattr(data_api.subprocess, "Popen",
+                        lambda cmd, **kw: commands.append(cmd) or SimpleNamespace(pid=os.getpid()))
+    monkeypatch.setattr(data_api, "Thread", lambda **kw: SimpleNamespace(start=lambda: None))
+    monkeypatch.setattr(data_api, "latest_complete_session", lambda *a, **kw: day)
+    now = datetime.fromisoformat(day + "T17:32:00+08:00")
+    data_api._automatic_update(now, 15, catch_up=True)
+    assert commands[0][-2:] == ["--resume-job-id", "legacy-3"] and "--defer" not in commands[0]
+    assert data_api._automatic_update(now, 15, catch_up=True) is None and len(commands) == 1
+
+
+def test_scheduled_recovery_does_not_spend_an_exhausted_sibling_budget(jobs, monkeypatch):
+    day = "2026-11-23"
+    for i in range(3):
+        stages = {"tail": {"status": "completed"},
+                  "evidence": {"status": "failed", "message": "证据不可用"}}
+        if i == 2:
+            stages["market"] = {"status": "failed", "message": "市场视图待补"}
+        data_api._save(dict(job_id=f"failed-{i}", target_date=day, kind="data_update", status="partial",
+                            origin="scheduled", created_at=day + f"T15:{i}0:00+08:00",
+                            result=dict(raw_status="completed", pipeline_status="partial",
+                                        coverage={"passed": True}, pipeline=stages)))
+    commands = []
+    monkeypatch.setattr(data_api, "make_run_id", lambda *a: "retry")
+    monkeypatch.setattr(data_api.subprocess, "Popen",
+                        lambda cmd, **kw: commands.append(cmd) or SimpleNamespace(pid=os.getpid()))
+    monkeypatch.setattr(data_api, "Thread", lambda **kw: SimpleNamespace(start=lambda: None))
+    monkeypatch.setattr(data_api, "load_data_config", lambda: {"update": {"auto_update_after_close": True}})
+    status = _get("/api/data/status").payload["current_readiness"]
+    assert status["market"]["status"] == "retrying"
+    assert status["evidence"]["status"] == "blocked" and status["evidence"]["attempts"] == 3
+    data_api._submit(scheduled_at=datetime.fromisoformat(day + "T16:30:00+08:00"))
+    assert commands[0][-4:] == ["--defer", "evidence", "--resume-job-id", "failed-2"]
+
+
 def test_current_readiness_uses_actual_inputs_and_keeps_old_receipts_as_history(jobs, monkeypatch):
     import sqlite3
 
@@ -371,7 +475,8 @@ def test_current_readiness_uses_actual_inputs_and_keeps_old_receipts_as_history(
     monkeypatch.setattr(ModelRegistry, "_ensure_schema", lambda self: pytest.fail("GET attempted to initialize registry"))
     monkeypatch.setattr(ModelRegistry, "_migrate_legacy_json", lambda self: pytest.fail("GET attempted to migrate registry"))
 
-    def current_model(reader):
+    def current_model(reader, *, selection):
+        assert selection == "production"
         assert reader.entries() == []
         return {"kind": "archived_rag", "model_id": "test"}
     monkeypatch.setattr(production_backtest, "current_model", current_model)
@@ -393,3 +498,68 @@ def test_current_readiness_uses_actual_inputs_and_keeps_old_receipts_as_history(
     assert status["latest_job"]["result"]["message"] == "旧任务仍有21只缺失。"
     assert data_api._job_file("old").read_bytes() == old_before
     assert registry.read_bytes() == registry_before
+
+
+def test_status_distinguishes_selected_winner_from_handover_and_dispatch(jobs, monkeypatch):
+    from my_strategy.research_workbench import (
+        daily_report, direct_release, expert_joint_evolution, expert_retraining, market_quotes,
+        score_health, training_snapshot,
+    )
+
+    day = "2026-11-23"
+    saved = dict(enabled=True, training_enabled=True, state="waiting_publication", rag_day=day,
+                 rag_round=dict(round_id="round", status="completed"),
+                 candidate_replay=dict(round_id="round", package_id="winner", target=day,
+                                       direct=True, status="completed", model_id="new-model"))
+    release = dict(enabled=True, state="blocked", reason="需核验回放输入", round_id="round",
+                   package_id="winner", active_package_id="active", attempt_day=day, attempts=6,
+                   max_attempts=6, blocked_type="exhausted", retry_at=None)
+    monkeypatch.setattr(expert_joint_evolution, "_state", lambda: saved)
+    monkeypatch.setattr(direct_release, "enabled", lambda: True)
+    monkeypatch.setattr(direct_release, "context", lambda: release)
+    monkeypatch.setattr(expert_retraining, "_read", lambda: {
+        "state": "completed", "completed_through": day, "interval_sessions": 5})
+    monkeypatch.setattr(data_update, "trading_sessions", lambda: pd.bdate_range(day, periods=6))
+    monkeypatch.setattr(market_quotes, "snapshot", lambda: {})
+    monkeypatch.setattr(data_api, "current_readiness", data_api._automation_readiness)
+    monkeypatch.setattr(data_api, "_stock_score_readiness", lambda *_: {"status": "waiting"})
+    monkeypatch.setattr(training_snapshot, "latest", lambda: None)
+    monkeypatch.setattr(daily_report, "stage", lambda *_: {})
+    monkeypatch.setattr(score_health, "portfolio_stage", lambda *_: None)
+    monkeypatch.setattr(data_api.market_update, "benchmark_quality", lambda: {})
+    monkeypatch.setattr(data_api, "_retry_plan", lambda *_: {
+        "evolution": dict(attempts=1, max_attempts=3, next_retry_at=None, last_error=None)})
+    monkeypatch.setattr(data_api.close_recovery, "supervision", lambda *_: {})
+
+    current = data_api._status()["current_readiness"]
+    assert current["retraining"]["status"] == "completed" and current["retraining"]["next_run"] == "2026-11-30"
+    assert data_api._automation_readiness("2026-11-24")["retraining"]["status"] == "scheduled"
+    assert current["evolution"]["status"] == "completed"
+    assert current["evolution"]["model_id"] == "new-model"
+    assert "attempts" not in current["evolution"]
+    stage = current["publication"]
+    assert stage["status"] == "blocked" and stage["message"] == release["reason"]
+    assert stage["date"] == day and stage["attempts"] == stage["max_attempts"] == 6
+    assert stage["active_package_id"] == "active" and stage["package_id"] == "winner"
+    assert saved["state"] == "waiting_publication"
+
+    release.update(attempts=2, blocked_type="transient", retry_at="2026-11-23T10:15:00+00:00")
+    stage = data_api._automation_readiness(day)["publication"]
+    assert stage["status"] == "retrying" and stage["next_retry_at"] == "2026-11-23T18:15:00+08:00"
+    release.update(retry_at="not-a-date")
+    stage = data_api._automation_readiness(day)["publication"]
+    assert stage["status"] == "blocked" and stage["next_retry_at"] is None
+    release.update(state="paused", reason="已暂停")
+    stage = data_api._automation_readiness(day)["publication"]
+    assert stage["status"] == "skipped" and stage["next_retry_at"] is None
+    release.update(state="active", active_package_id="winner", reason="已接管", retry_at=None,
+                   attempt_day=None, close_day=day, activated_at="2026-12-26T11:17:43+08:00")
+    active = data_api._automation_readiness(day)["publication"]
+    assert active["status"] == "completed" and active["date"] == day and active["activated_at"] == release["activated_at"]
+    saved.update(state="failed", message="新一轮优化失败")
+    current = data_api._automation_readiness(day)
+    assert current["evolution"]["status"] == "failed"
+    saved.update(state="rag_blocked", rag_round=dict(round_id="other", status="blocked"))
+    release.update(state="blocked")
+    current = data_api._automation_readiness(day)
+    assert current["evolution"]["status"] == "failed" and "model_id" not in current["publication"]

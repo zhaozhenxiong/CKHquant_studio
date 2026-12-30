@@ -316,13 +316,15 @@ def _verified_prices(roster: Sequence[str], eligible: pd.Index, paths: dict[str,
 
 
 def _verify_retrieval(path: Path, eligible: pd.DataFrame, roster: Sequence[str], day: date,
-                      index_revision: str) -> dict[str, list[dict]]:
+                      index_revision: str, *, cutoff: str | None = None) -> dict[str, list[dict]]:
     required = {"stock", "mode", "rank", "neighbor_stock", "neighbor_date", "neighbor_start",
                 "neighbor_label_end", "neighbor_target", "neighbor_window", "similarity"}
     audit = _daily_table(path, required, day)
     anchors = pd.to_datetime(audit["neighbor_date"], errors="raise")
     starts = pd.to_datetime(audit["neighbor_start"], errors="raise")
     known = pd.to_datetime(audit["neighbor_label_end"], errors="raise")
+    if cutoff and not known.le(pd.Timestamp(cutoff)).all():
+        raise ValueError("数字近邻标签晚于冻结的开发期截止日。")
     query_start = pd.to_datetime(eligible["rag_start"], errors="raise")
     similarities = audit["similarity"].to_numpy(dtype=np.float32)
     targets = audit["neighbor_target"].to_numpy(dtype=float)
@@ -367,6 +369,7 @@ def _verify_retrieval(path: Path, eligible: pd.DataFrame, roster: Sequence[str],
 
 def load_daily_bundle(
     bundle: Path, *, day: str, roster: Sequence[str], index_revision: str, index_day: str,
+    frozen_sources: dict | None = None,
 ) -> tuple[pd.DataFrame, dict]:
     """Read an immutable trusted-producer bundle and refuse stale or partial inputs."""
     requested = _day(day)
@@ -391,6 +394,13 @@ def load_daily_bundle(
     if set(files) != set(SOURCE_ROLES):
         raise ValueError("候选日包缺少绑定的行情、日历或特征证据。")
     versions = record.get("source_versions", {})
+    cutoff = None
+    if frozen_sources is not None:
+        from .rag_shadow import DEVELOPMENT_END
+        cutoff = DEVELOPMENT_END
+        if (record.get("retrieval_development_end") != cutoff or set(frozen_sources) != {"feature_panel", "retrieval"}
+                or any(versions.get(k) != v for k, v in frozen_sources.items())):
+            raise ValueError("独立观察日包的特征、检索来源或标签截止日与开发版本不符。")
     if set(versions) != set(SOURCE_ROLES) or not all(isinstance(value, str) and value.strip() for value in versions.values()):
         raise ValueError("候选日包缺少输入版本。")
     paths = {role: _artifact(bundle, item["path"], item["sha256"]) for role, item in files.items()}
@@ -434,7 +444,7 @@ def load_daily_bundle(
     market = _verified_prices(roster_list, eligible.index, paths, requested)
     if set(rows.columns).intersection(market.columns) != {"stock"}:
         raise ValueError("特征表不能覆盖核验后的行情字段。")
-    neighbors = _verify_retrieval(paths["retrieval"], eligible, roster_list, requested, index_revision)
+    neighbors = _verify_retrieval(paths["retrieval"], eligible, roster_list, requested, index_revision, cutoff=cutoff)
     rows = rows.merge(market, on="stock", how="left", validate="one_to_one")
     return rows, {
         "mode": "trusted_postclose", "day": day, "next_session": next_day.isoformat(),

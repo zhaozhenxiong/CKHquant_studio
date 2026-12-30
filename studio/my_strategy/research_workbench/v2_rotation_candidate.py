@@ -54,10 +54,32 @@ def historical_ranks(model, predictions):
     return predictions.assign(multimodal_rank=upgraded.where(active).astype(float))
 
 
+def _rotation_quality(replay, path: Path) -> dict:
+    """Measure the two actual rolling-expert development folds, never the parent's old multimodal ranks."""
+    def upgraded(fold, original):
+        scores = pd.read_parquet(path, columns=[*KEYS, "knn_v1", "multi_v2"], filters=[("fold", "=", fold)])
+        return joint.align(original, scores)
+
+    return rounds._quality(replay, transform=upgraded)
+
+
+def _verify_quality(record: dict) -> None:
+    policy = record.get("selection_policy")
+    if policy is None and "selection_policy" not in record["priority_rotation"]:
+        return  # Read-only compatibility with prior immutable nominations.
+    quality = record["development"].get("quality", {}).get("standard")
+    if (not policy or policy != record["priority_rotation"].get("selection_policy")
+            or policy.get("gates") != rounds.promotion.GATES or policy.get("weights") != rounds.promotion.WEIGHTS
+            or not quality or quality.get("knn_weights") != rounds.promotion.choices(quality)
+            or 68 not in quality["knn_weights"] or not release.paired_weight_valid(record["selected"], policy)):
+        raise ValueError("重点候选缺少通过核验的开发评分质量或新版晋升规则，只能保留为研究结果。")
+
+
 def verify(record):
     """A nomination is a single fixed policy. It cannot masquerade as an automatic search winner."""
     candidate = record["selected"]
     origin = record["priority_rotation"]
+    _verify_quality(record)
     tree = candidate["rotation_expert"]
     history = candidate["rotation_history"]
     if (origin["mode"] != MODE or candidate["mode"] != "standard" or not rounds.rotation_options(candidate)
@@ -100,7 +122,8 @@ def prepare(center_id: str) -> str:
             or published["curve"] != arm["curve"] or spec["plan"] != joint.portfolios(view)[7]
             or spec["experts"] != view["sources"]["experts"]):
         raise ValueError("重点候选与已发布复验或生产对照不一致。")
-    origin = {"mode": MODE, "center_id": center_id, "parent": parent["run_id"],
+    policy = rounds.promotion.freeze()
+    origin = {"mode": MODE, "center_id": center_id, "parent": parent["run_id"], "selection_policy": policy,
               "parent_sha256": parent["selection_sha256"], "cost_run": report["run_id"],
               "cost_sha256": digest, "review": source["review"], "review_sha256": status["report_sha256"],
               "policy": arm["params"], "rotation": rounds.ROTATION, "incumbent": current,
@@ -114,20 +137,26 @@ def prepare(center_id: str) -> str:
         write_json(root / "status.json", {"status": "running", "phase": "development"})
         joint._worker(ctx, parent, spec["experts"], spec["score_sha256"])
         engine = joint._engine
+        score_path, _, score_sha = joint.fusion._source(spec["experts"], "scores")
+        if score_sha != spec["score_sha256"]:
+            raise ValueError("滚动评分已变化。")
+        quality = _rotation_quality(engine.source, score_path)
+        write_json(root / "reports" / "development_quality.json",
+                   {"run_id": ctx.run_id, "quality": {"standard": quality}, "policy": policy})
+        if 68 not in quality["knn_weights"]:
+            raise ValueError("P7 使用的 KNN 或滚动多模态开发评分质量未通过，保留为研究结果，禁止进入生产确认。")
         engine.source.scores = lambda fold, knn, rag: engine.score_panel(fold, rag, False)
         result = joint.JointGrid(engine.source, **rounds.ROTATION).summary(
             rounds.study.DEVELOPMENT, arm["params"], "double", archive=(root, "candidate-rotation"))
         if any(result[key] != arm["report"][key] for key in ("folds", "portfolio", "aggregate")):
             raise ValueError("P7 开发评分、交易或风险指标无法复现。")
         standard = parent["standard"]
-        score_path, _, score_sha = joint.fusion._source(spec["experts"], "scores")
-        if score_sha != spec["score_sha256"]:
-            raise ValueError("滚动评分已变化。")
         tree = expert.freeze(standard, root / "models")
         history = _history(standard, score_path, root)
         artifacts = [{"path": Path(item["path"]).relative_to(root.resolve()).as_posix(),
                       "sha256": item["sha256"]} for item in (tree, history)]
         selected = {**standard, "entrypoint": "rotation", "rotation": rounds.ROTATION,
+                    "weight_policy": policy["version"],
                     "rotation_expert": tree, "rotation_history": history, "portfolio": result["portfolio"],
                     "params": {k: arm["params"][k] for k in (*rounds.study.PARAMS, "knn_weight_pct", "rag_weight_pct")},
                     "development_net_return": rounds.study._objective(result),
@@ -140,13 +169,18 @@ def prepare(center_id: str) -> str:
         record = {k: parent[k] for k in ("schema", "scope", "scope_count", "universe_sha256", "incumbent",
                   "standard", "trend", "expert_mix", "comparison_cost", "expense_model", "initial_cash", "execution_evidence")}
         record.update(run_id=ctx.run_id, mode="standard", priority_rotation={**origin, "files": artifacts},
-                      request={**parent["request"], "trials": 0, "seed": 42}, selected=selected,
+                      selection_policy=policy, expert_mix=policy["version"],
+                      request={**{k: v for k, v in parent["request"].items() if k != "ranking_policy"},
+                               "trials": 0, "seed": 42}, selected=selected,
                       frozen_at=now.isoformat(timespec="seconds"), first_session=str(dates[0].date()),
                       confirmation_sessions=rounds.CONFIRMATION_SESSIONS,
                       calendar_sessions_at_freeze=min(len(dates), rounds.CONFIRMATION_SESSIONS),
                       development={"windows": parent["development"]["windows"], "candidates": [selected],
+                                   "weight_policy": policy["version"], "quality": {"standard": quality},
                                    "baseline": parent["development"]["baseline"],
                                    "search_summary": {"total_trials": 1, "unique_trials": 1}})
+        if policy != rounds.promotion.freeze() or expert_replay._sha(score_path) != score_sha:
+            raise ValueError("重点候选的计算规则或滚动评分在复验期间变化，禁止封存。")
         verify(record)
         write_json(root / rounds.SELECTION, record)
         write_json(root / rounds.REPORT, {**record, "run": ctx.to_dict(),

@@ -270,6 +270,13 @@ def main() -> None:
     parser.add_argument("--json", action="store_true", help="Print a JSON payload with rows and DB summary.")
     args = parser.parse_args()
 
+    from my_strategy.research_workbench import v3_runtime
+
+    if v3_runtime.enabled():
+        if not v3_runtime.settings()["market"]:
+            parser.error("V3 行情更新已暂停，禁止补采和核验。")
+        parser.error("V3 已接管，请使用 python -m my_strategy.cli update-data 进行完整行情更新。")
+
     started_at = datetime.now().astimezone().isoformat(timespec="seconds")
     update_id = args.update_id or f"data_update_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
     config = load_data_config(args.config)

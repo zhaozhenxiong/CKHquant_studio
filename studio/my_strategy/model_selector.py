@@ -190,7 +190,15 @@ def scan_model_reports(kind: str) -> list[dict[str, Any]]:
     return rows
 
 
+def _require_legacy_selector() -> None:
+    from my_strategy.research_workbench import v3_runtime
+
+    if v3_runtime.enabled():
+        raise RuntimeError("V3 已接管，禁止选择、读取或重建旧模型指针。")
+
+
 def select_best_model(kind: str) -> dict[str, Any] | None:
+    _require_legacy_selector()
     rows = scan_model_reports(kind)
     eligible = [
         row
@@ -212,6 +220,7 @@ def refresh_best_models(*, bootstrap_if_missing: bool = True) -> dict[str, Any]:
     empty legacy registry, where no incumbent exists to protect.
     """
 
+    _require_legacy_selector()
     ml_candidate = select_best_model("ml")
     dl_candidate = select_best_model("deep_learning")
     service = default_registry()
@@ -303,6 +312,7 @@ def _bootstrap_champion(service: Any, kind: str, row: dict[str, Any] | None) -> 
 
 
 def load_best_models(refresh_if_missing: bool = True) -> dict[str, Any]:
+    _require_legacy_selector()
     if read_db_first():
         artifact = get_data_access().get_json_artifact("model_registry", "best_models")
         if artifact is not None:

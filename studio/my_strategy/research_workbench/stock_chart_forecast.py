@@ -109,7 +109,8 @@ def _calendar(revision: dict | None) -> tuple[pd.DatetimeIndex, dict]:
     return sessions, proof
 
 
-def _input(chart: dict, revision: dict | None) -> tuple[dict, list[dict]]:
+def _input(chart: dict, revision: dict | None, *, parameters: dict | None = None) -> tuple[dict, list[dict]]:
+    settings = parameters or PARAMETERS
     symbol = chart["symbol"]
     last = _last_bar(chart)
     as_of = last["time"]
@@ -130,9 +131,9 @@ def _input(chart: dict, revision: dict | None) -> tuple[dict, list[dict]]:
     observations = pd.concat(references, ignore_index=True).drop_duplicates()
     if observations["date"].duplicated().any():
         raise ValueError("冻结原价包含内容冲突的同日行情。")
-    observations = observations.sort_values("date").tail(PARAMETERS["lookback"]).copy()
-    if len(observations) < PARAMETERS["lookback"]:
-        raise ValueError(f"新浪原价冻结样本不足 {PARAMETERS['lookback']} 根。")
+    observations = observations.sort_values("date").tail(settings["lookback"]).copy()
+    if len(observations) < settings["lookback"]:
+        raise ValueError(f"新浪原价冻结样本不足 {settings['lookback']} 根。")
     if not observations["source"].eq("sina_klc_reported").all():
         raise ValueError("预测历史缺少受支持的新浪未复权来源。")
     cut = pd.Timestamp(as_of)
@@ -152,13 +153,13 @@ def _input(chart: dict, revision: dict | None) -> tuple[dict, list[dict]]:
     available = sessions[(sessions >= observations["date"].iloc[0]) & (sessions <= future[-1])]
     calendar["history_and_forecast_sessions_sha256"] = stable_hash(available.strftime("%Y-%m-%d").tolist())
     observations["date"] = observations["date"].dt.strftime("%Y-%m-%d")
-    request = {"symbol": symbol, "as_of": as_of, "calendar": calendar, "parameters": dict(PARAMETERS),
+    request = {"symbol": symbol, "as_of": as_of, "calendar": calendar, "parameters": dict(settings),
                "history": observations.loc[:, ["date", *OHLCV]].to_dict("records"),
                "future_dates": future.strftime("%Y-%m-%d").tolist()}
     return request, evidence
 
 
-def _infer(request: dict) -> dict:
+def _worker(request: dict | list[dict]) -> dict | list[dict]:
     interpreter = os.environ.get("KCPREDICT_PYTHON", "").strip()
     if not Path(interpreter).is_file():
         raise ValueError("未配置已安装的独立 KCPredict Python 运行时。")
@@ -173,19 +174,30 @@ def _infer(request: dict) -> dict:
     if process.returncode:
         reason = process.stderr.decode("utf-8", errors="replace").strip()
         raise ValueError(f"KCPredict 离线推理失败：{reason[:320] or process.returncode}。")
-    result = json.loads(process.stdout)
+    return json.loads(process.stdout)
+
+
+def _validate_result(request: dict, result: dict) -> dict:
+    expected = request["parameters"]
     cutoff = result.get("input", {})
     identity = result.get("identity", {})
     settings = identity.get("parameters", {})
-    if (cutoff.get("rows") != PARAMETERS["lookback"] or cutoff.get("history_end") != request["as_of"]
+    if not result.get("forecast") and result.get("quality", {}).get("valid_samples") == 0:
+        raise ValueError("全部采样路径未通过量价检查，无法计算分位区间。")
+    if (cutoff.get("rows") != expected["lookback"] or cutoff.get("history_end") != request["as_of"]
             or cutoff.get("history_start") != request["history"][0]["date"]
             or identity.get("future_dates") != request["future_dates"]
             or identity.get("calendar") != {"identity": request["calendar"], "verified": True}
-            or any(settings.get(key) != value for key, value in PARAMETERS.items() if key != "device")
+            or any(settings.get(key) != value for key, value in expected.items() if key != "device")
+            or len(result.get("samples") or []) != expected["samples"]
             or not str(result.get("resource", {}).get("actual_device", "")).startswith("cuda:")
             or not cutoff.get("data_sha256") or len(identity.get("assets") or []) != 4):
         raise ValueError("冻结预测返回的行情、日历或模型身份不一致。")
     return result
+
+
+def _infer(request: dict) -> dict:
+    return _validate_result(request, _worker(request))
 
 
 def _set_forecast(chart: dict, forecast: dict) -> dict:

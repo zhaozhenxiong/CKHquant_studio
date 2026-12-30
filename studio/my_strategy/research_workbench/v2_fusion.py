@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 
 from . import expert_full_rag_round as rounds, expert_full_rag_study as study, expert_replay, latent_api
-from . import v2_ablation as ablation
+from . import trend_policy, v2_ablation as ablation
 from .runner import _write_table, write_json
 
 
@@ -105,17 +105,31 @@ def blend(frame: pd.DataFrame) -> pd.DataFrame:
     return f
 
 
-def source_frame(replay, trend, scores: pd.DataFrame, cases: pd.DataFrame) -> pd.DataFrame:
+def source_frame(replay, trend, scores: pd.DataFrame, cases: pd.DataFrame, *,
+                 trend_mode: str = "guarded", selected: pd.DataFrame | None = None) -> pd.DataFrame:
     frames = []
     for period in study.DEVELOPMENT:
         tape = replay.tapes(period)
         rows = tape.scores.loc[tape.scores.knn_rank.notna(), KEYS].copy()
-        other = trend.tapes(period).scores
-        proposals = rows.merge(other, on=KEYS, how="left", validate="one_to_one")
-        proposals["trend"] = (.68 * proposals.knn_rank + .32 * proposals.multimodal_rank)
-        proposals["fold"] = period
-        frames.append(proposals[KEYS + ["trend", "fold"]])
+        if selected is None:
+            other = trend.tapes(period).scores
+            rows = rows.merge(other, on=KEYS, how="left", validate="one_to_one")
+        frames.append(rows.assign(fold=period))
     pool = pd.concat(frames, ignore_index=True)
+    if selected is None:
+        selected = trend_policy.combine(pool, mode=trend_mode)
+        pool = pool[KEYS + ["fold"]]
+    cols = [c for c in selected if c == "trend" or c.startswith("trend_")]
+    pool = pool.merge(selected[KEYS + cols], on=KEYS, how="left", validate="one_to_one")
+    if "trend_mode" in pool:
+        if pool.trend_mode.count() != len(selected):
+            raise ValueError("趋势开发股票日超出主专家研究池。")
+        missing = pool.trend_mode.isna()
+        pool.loc[missing, "trend_reason"] = "excluded"
+        pool.loc[missing, ["trend_knn_weight", "trend_multimodal_weight"]] = 0.
+        pool["trend_mode"] = pool.trend_mode.fillna(trend_mode)
+        for field in [*trend_policy.SHARES, "trend_pool_size"]:
+            pool[field] = pool.groupby("date")[field].transform("max")
     if len(scores) != len(pool):
         raise ValueError("研究信号与开发池大小不符。")
     frame = pool.merge(scores, on=[*KEYS, "fold"], validate="one_to_one")
@@ -150,7 +164,31 @@ def _source(run_id: str, name: str) -> tuple[Path, dict, str]:
     return path, report, digest
 
 
-def run(round_id: str, expert_id: str, case_id: str) -> str:
+def _trend_selection(record, expert_id, case_id, decision):
+    """Bind the selected series to the exact development runs before any frozen projection."""
+    from . import trend_study, v2_center
+    root = latent_api._run_folder(decision["run_id"])
+    status = latent_api._read(expert_replay._file(root, "status.json"))
+    report = latent_api._read(v2_center._verified(root, "reports/summary.json", decision["report_sha256"]))
+    if ("status" in decision or status != {**decision, "status": "completed"} or report.get("development_only") is not True
+            or report["round_id"] != record["run_id"] or report["expert_id"] != expert_id
+            or report["case_id"] != case_id or report["trend"] != record["trend"]
+            or report["code"] != trend_study.implementation()
+            or any(report[k] != v for k, v in decision.items() if k != "report_sha256")
+            or trend_study.select(report["experiments"])["mode"] != decision["mode"]):
+        raise ValueError("趋势开发对照的轮次、输入、算法或选择证据不匹配。")
+    path = v2_center._verified(root, "signals/trend.parquet", decision["signals_sha256"])
+    selected = pd.read_parquet(path)
+    mode = decision["mode"]
+    original = v2_center._verified(root, f"signals/{mode}.parquet", report["experiments"][mode]["sha256"])
+    if (not selected.equals(pd.read_parquet(original)) or not selected.trend_mode.eq(mode).all()
+            or selected.date.max() > pd.Timestamp(record["development"]["windows"]["oos_2"]["end"])):
+        raise ValueError("趋势入选评分与实际参赛版本或开发截止日不符。")
+    return selected
+
+
+def run(round_id: str, expert_id: str, case_id: str, *, decision: dict | None = None) -> str:
+    from . import trend_study
     started = monotonic()
     record = rounds.load(round_id)
     exp, training, exp_sha = _source(expert_id, "scores")
@@ -158,26 +196,28 @@ def run(round_id: str, expert_id: str, case_id: str) -> str:
     if (training["config"]["round_id"] != round_id or cases["round_id"] != round_id or
             training["config"]["selection"] != record["selection_sha256"]):
         raise ValueError("融合输入来自不同的训练轮次。")
+    if decision is None:
+        decision = trend_study.development(round_id, expert_id, case_id)
+    selected = _trend_selection(record, expert_id, case_id, decision)
     context = ablation.begin(record, "v2-fusion", {"expert_id": expert_id, "case_id": case_id,
+        "trend_policy": decision,
         "fusion_sha256": expert_replay._sha(Path(__file__)), "experts_sha256": exp_sha, "cases_sha256": rag_sha,
         "policies": POLICIES, "params": record["selected"]["params"]})
     print(context.run_id, flush=True)
     rows = []
     try:
         replay = ablation.inputs(record, context)
-        trend = ablation.inputs(record, context, "trend")
-        rounds._bounds(replay.identity, trend.identity)
         cols = [*KEYS, "target", "label_end", "fold", "knn_v2", "multi_v2", "knn_v1", "multi_v1",
                 "knn_confidence", "multi_confidence", "knn_neighbors", "knn_distance"]
-        frame = source_frame(replay, trend, pd.read_parquet(exp, columns=cols), pd.read_parquet(rag))
-        trend.tapes.cache_clear()
-        del trend
+        frame = source_frame(replay, None, pd.read_parquet(exp, columns=cols), pd.read_parquet(rag),
+                             trend_mode=decision["mode"], selected=selected)
+        del selected
         frame = blend(frame)
         if not np.isfinite(frame[list(POLICIES)].to_numpy()).all():
             raise ValueError("融合信号含有无效值。")
         out = context.subdir("signals") / "fusion.parquet"
         _write_table(out, frame.drop(columns=["target", "label_end"]))
-        details = {"round_id": round_id, "expert_id": expert_id, "case_id": case_id,
+        details = {"round_id": round_id, "expert_id": expert_id, "case_id": case_id, "trend_policy": decision,
                    "fusion_sha256": expert_replay._sha(out)}
         aligned = {p: replay.tapes(p).scores[KEYS].join(frame.set_index(KEYS)[list(POLICIES)],
                    on=KEYS, validate="one_to_one") for p in study.DEVELOPMENT}

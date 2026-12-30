@@ -59,7 +59,10 @@ def test_backtest_keeps_old_results_while_new_submissions_use_the_resolved_model
 
 def test_rag_config_can_advance_independently_of_the_archived_result():
     backtest = (WEB / "strategy-backtest.js").read_text(encoding="utf-8")
-    assert "if (!pinned || ((job || packageId) && changed))" in backtest
+    assert "if (!pinned || ((job || packageId || preset) && changed))" in backtest
+    assert "body.rebalance = readRotation()" in backtest
+    assert "function rotationReport(archive)" in backtest
+    assert "function markRotationEvents(archive)" in backtest
     assert 'query.set("package_id", packageId)' in backtest
     assert "values.end = config.defaults?.end || config.end" in backtest
     assert 'if (!Object.hasOwn(local.ragDates, "end") && input("end").value' in backtest

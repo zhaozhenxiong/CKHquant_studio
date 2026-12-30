@@ -1,0 +1,54 @@
+#page-intent,#page-quality{display:grid;gap:16px;min-width:0;grid-template-columns:minmax(0,1fr);--accent:var(--teal)}
+#page-intent[hidden],#page-quality[hidden],#page-intent [hidden]{display:none!important}
+.ip-head,.ip-title,.ip-bar,.ip-actions,.ip-search,.ip-foot{display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-width:0}
+.ip-head,.ip-title,.ip-bar,.ip-foot{justify-content:space-between}
+#page-intent .ip-head,#page-quality .ip-head{margin-bottom:0}
+.ip-title,.ip-meta,.ip-balance,.ip-foot{border:1px solid var(--rule);border-radius:12px;padding:15px 19px;background:var(--surface);min-width:0;overflow-wrap:anywhere}
+.ip-title h2{font-size:19px;margin:0 0 5px}.ip-title p,.ip-head p,.ip-meta,.ip-actions{font-size:13px;color:var(--muted);margin:0}
+.ip-title p{line-height:1.7}.ip-balance{background:linear-gradient(105deg,var(--mint),var(--surface));padding:4px}
+.ip-balance .rv-stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:20px}
+.ip-balance .rv-stats dd{font-size:clamp(15px,1.65vw,23px);letter-spacing:-.4px;white-space:normal;overflow-wrap:anywhere}
+#ip-note,.ip-alert,.ip-empty{background:var(--warning-bg);color:var(--amber);border-radius:7px;padding:11px 14px;font-size:13px;line-height:1.7;margin:0;overflow-wrap:anywhere}
+.ip-alert button{margin-left:12px}
+.ip-actions a,#page-intent .rv-scroll a,#page-quality .rv-scroll a{color:var(--teal);text-decoration:underline;text-underline-offset:3px}
+.ip-actions select,#page-intent input:not([type=checkbox]),#page-intent select,#page-quality select,#page-quality input{background:var(--surface);color:var(--ink);border:1px solid var(--rule);border-radius:6px;padding:8px 10px;max-width:100%;min-height:36px;font:13px var(--digits)}
+.ip-actions select{max-width:min(100%,230px)!important;text-overflow:ellipsis}
+.ip-form{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,205px),1fr));gap:13px;padding:16px 18px}
+.ip-search,.ip-confirm,#ip-matches:not(:empty),#ip-flow-form{padding:14px 18px}
+.ip-search{align-items:end}.ip-search label{flex:1 1 180px;min-width:0}
+.ip-meta summary{cursor:pointer;color:var(--teal);font-weight:650}
+#ip-form{display:grid;gap:16px;min-width:0;grid-template-columns:minmax(0,1fr)}
+#ip-form .ip-meta{border:0;border-top:1px solid var(--rule);border-radius:0}
+#ip-form .ip-form .field{min-width:0}
+#ip-items input{width:108px}.ip-foot{position:sticky;bottom:6px;z-index:2;box-shadow:0 -3px 15px #112d380e}
+.ip-sectors{display:grid;gap:14px;padding:16px 18px;font-size:13px}.ip-sectors b{float:right}
+.ip-sectors meter{display:block;width:100%;height:10px;accent-color:var(--teal)}
+#page-intent .rv-scroll,#page-quality .rv-scroll{max-height:460px}
+#page-intent .rv-scroll th,#page-quality .rv-scroll th{position:sticky;top:0;background:var(--paper);z-index:1}
+#page-intent .rv-options{flex-wrap:wrap}
+.ip-score-summary{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 16px;padding:12px 16px;background:var(--paper);font-size:12px;color:var(--muted)}
+.ip-score-summary strong,.ip-evidence summary{color:var(--teal)}
+.ip-evidence summary{cursor:pointer;white-space:nowrap}
+.ip-health.ip-confirmed,.ip-health.ip-queued,.ip-health.ip-weak,.ip-health.ip-watch{color:var(--amber)}
+.ip-health.ip-missing,.ip-health.ip-restricted{color:var(--muted)}
+.ip-simulation{border-top:1px solid var(--rule);padding-bottom:12px}
+.ip-simulation .ip-meta{margin-inline:12px}
+#ip-rotation-form .field{min-width:0}
+#ip-rotation-form .ip-foot{box-shadow:none;border:none;border-radius:0;border-top:1px solid var(--rule)}
+.ip-evidence>div{min-width:185px;max-width:270px;white-space:normal;line-height:1.6;text-align:left;padding:8px 0;color:var(--muted)}
+.score-missing{font-size:12px;color:var(--muted)}
+.score-window-warning{display:block;color:var(--amber);white-space:normal;line-height:1.5}
+#page-intent .rv-panel>header{flex-wrap:wrap}
+#page-intent .rv-panel>header select{width:auto}
+.strategy-watchlist>.ip-actions{margin:10px 0}
+.strategy-watchlist>.ip-actions button{padding:6px 8px;font-size:12px}
+#page-intent .ip-actions .button-primary,#quality-search .button-primary{width:auto}
+#page-intent .ip-head .ip-actions{max-width:100%}
+#page-intent #ip-list{max-width:min(100%,272px)!important}
+@media(max-width:670px){
+  #page-intent .ip-head .ip-actions{display:grid;grid-template-columns:minmax(0,1fr) auto;width:100%}
+  #page-intent #ip-list{grid-column:1/-1;width:100%;max-width:100%!important}
+  #page-intent #ip-version{width:100%;max-width:100%!important}
+}
+@media(max-width:840px){.ip-balance .rv-stats{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.ip-actions{gap:6px}.ip-title,.ip-foot{padding:12px}.ip-form{padding:12px}.ip-head>div{max-width:100%}.ip-actions .field{max-width:100%}.ip-foot{position:static}.ip-balance .rv-stats dd{font-size:16px}}
+@media(min-width:671px){.sidebar .navigation{overflow-y:auto;min-height:0;scrollbar-width:thin}}

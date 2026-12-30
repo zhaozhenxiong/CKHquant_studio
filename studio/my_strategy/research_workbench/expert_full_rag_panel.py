@@ -13,6 +13,7 @@ import pandas as pd
 from my_strategy.core.run_context import create_run_context, stable_hash
 from . import evidence_store, expert_replay, latent_api
 from .expert_blend_policy import BlendPolicy
+from .expert_promotion_policy import KNN_CHOICES
 from .runner import write_json
 
 
@@ -199,19 +200,26 @@ def catalog() -> list[dict]:
     return items
 
 
+def base_scores(knn: pd.Series, multi: pd.Series, weight: int) -> pd.Series:
+    """A zero-weight KNN cannot substitute for missing multimodal observations."""
+    if not weight:
+        return multi.where(multi.between(0, 1, inclusive="right") & np.isfinite(multi))
+    return BlendPolicy(weight).score(knn, multi)
+
+
 def blend(scores: pd.DataFrame, rag: pd.DataFrame, *, knn_weight_pct: int, rag_weight_pct: int,
           fixed_expert_mix: bool = False) -> pd.Series:
     """Combine same-session ranks. Missing evidence uses the production two-leg policy."""
-    if (type(knn_weight_pct) is not int or type(rag_weight_pct) is not int or knn_weight_pct < 1
+    if (type(knn_weight_pct) is not int or type(rag_weight_pct) is not int or not 0 <= knn_weight_pct <= 100
             or not 0 <= rag_weight_pct <= 100
-            or (fixed_expert_mix and knn_weight_pct != BASE_KNN_WEIGHT)
-            or (not fixed_expert_mix and knn_weight_pct + rag_weight_pct > 100)):
-        raise ValueError("三路权重需合计 100%，KNN 权重需大于零。")
+            or (fixed_expert_mix and rag_weight_pct and knn_weight_pct not in KNN_CHOICES)
+            or (not fixed_expert_mix and (not knn_weight_pct or knn_weight_pct + rag_weight_pct > 100))):
+        raise ValueError("专家与 RAG 权重不符合封存配方。")
     index = scores.index
     ranked = scores.reset_index() if not set(KEYS).issubset(scores) else scores
     knn, multi = ranked["knn_rank"], ranked["multimodal_rank"]
     if not rag_weight_pct:
-        return BlendPolicy(knn_weight_pct).score(knn, multi).set_axis(index)
+        return base_scores(knn, multi, knn_weight_pct).set_axis(index)
     values = rag.loc[:, [*KEYS, "rag_q50"]].copy()
     values["date"] = pd.to_datetime(values["date"], errors="raise")
     values["rag_q50"] = pd.to_numeric(values["rag_q50"], errors="raise").astype(float)
@@ -219,9 +227,9 @@ def blend(scores: pd.DataFrame, rag: pd.DataFrame, *, knn_weight_pct: int, rag_w
     if keys.isna().any().any() or keys.duplicated().any():
         raise ValueError("专家分数需要唯一且有效的股票交易日。")
     aligned = keys.join(values.set_index(KEYS), on=KEYS, validate="one_to_one")
-    rag_values = aligned["rag_q50"].where(knn.between(0, 1, inclusive="right") & np.isfinite(aligned["rag_q50"]))
+    base = base_scores(knn, multi, knn_weight_pct if fixed_expert_mix else BASE_KNN_WEIGHT)
+    rag_values = aligned["rag_q50"].where(base.notna() & np.isfinite(aligned["rag_q50"]))
     rag_rank = rag_values.groupby(aligned["date"]).rank(pct=True)
-    base = BlendPolicy(BASE_KNN_WEIGHT).score(knn, multi)
     both_weight = 100 - rag_weight_pct
     if fixed_expert_mix:
         return base.where(rag_rank.isna(), (base * both_weight + rag_rank * rag_weight_pct) / 100).set_axis(index)

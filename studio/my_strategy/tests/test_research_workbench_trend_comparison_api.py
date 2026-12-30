@@ -6,7 +6,7 @@ import pytest
 
 from my_strategy.model_registry import registry, strategy_lifecycle
 from my_strategy.research_workbench import (
-    cli, expert_api, expert_full_rag_panel, expert_joint_evolution, production_backtest,
+    cli, direct_release, expert_api, expert_full_rag_panel, expert_joint_evolution, production_backtest,
 )
 
 
@@ -45,6 +45,18 @@ def test_training_context_keeps_market_freeze_and_model_roles_separate(monkeypat
         "enabled": True, "cost": "double", "minimum_gain": 0, "status": "waiting",
         "first_session": "2026-12-10", "observed_sessions": 0, "confirmation_sessions": 20,
     }
+    monkeypatch.setattr(strategy_lifecycle, "resolve", lambda *_: {"kind": "expert", "package_id": "active"})
+    direct = {"enabled": True, "policy": "round_winner_v1", "state": "active", "round_id": "current"}
+    monkeypatch.setattr(direct_release, "context", lambda: direct)
+    for state in ("active", "paused"):
+        direct["state"] = state
+        active = expert_api._training_context()
+        assert active["direct"] == direct
+        assert active["candidate"] == profile["candidate"]
+        assert active["promotion"] == {
+            "enabled": state == "active", "cost": "double", "policy": "round_winner_v1",
+            "status": state, "observation_only": True,
+        }
 
 
 class Handler:

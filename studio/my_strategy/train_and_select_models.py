@@ -53,6 +53,9 @@ def main() -> None:
         sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
 
     args = parse_args()
+    from my_strategy.cli import require_legacy_command
+
+    require_legacy_command()
     stocks, stock_source = resolve_stocks(args.stocks, max_stocks=args.max_stocks or None)
     if not stocks:
         raise RuntimeError("No stocks found for training")

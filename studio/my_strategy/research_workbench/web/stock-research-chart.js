@@ -3,7 +3,6 @@
 /* SVG renderer adapted from KCPredict's MIT-licensed composite chart.
  * Historical facts, derived research marks and frozen scenarios remain separate. */
 (() => {
-  const $ = (id) => document.getElementById(id);
   const escape = (value) => String(value ?? "—").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const finite = (value) => typeof value === "number" && Number.isFinite(value);
   const short = (value) => String(value || "").slice(0, 10);
@@ -11,7 +10,7 @@
   const percent = (value, digits = 2) => finite(value) ? `${(value * 100).toFixed(digits)}%` : "—";
   const volume = (value) => finite(value) ? value >= 1e8 ? `${fmt(value / 1e8)}亿股` : value >= 1e4 ? `${fmt(value / 1e4)}万股` : `${fmt(value, 0)}股` : "—";
   const periodUnits = { 日线: "日", 周线: "周", 月线: "月" };
-  const palette = {
+  const lightPalette = {
     surface: "#fcfdfa", ink: "#182522", muted: "#566760", grid: "#e5ece7", rule: "#d5ded8",
     up: "#b43b42", down: "#12775d", blue: "#2a78d6", gold: "#eb6834", purple: "#6d28d9",
     amber: "#82530d", band: "#8aaae3", sample: "#7f98ba", future: "#edf2fa", chips: "#eb6834",
@@ -22,17 +21,27 @@
   const table = (headers, rows) => `<table><thead><tr>${headers.map((item) => `<th>${escape(item)}</th>`).join("")}</tr></thead><tbody>${rows.map((row) => `<tr>${row.map((cell) => `<td>${escape(cell)}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
 
   function create(options) {
+    const scope = options.scope || document;
+    const $ = (id) => options.scope ? scope.querySelector("#" + id) : document.getElementById(id);
+    const listeners = new AbortController();
+    const { signal } = listeners;
+    const darkPalette = { ...lightPalette,
+      surface: "#13232f", ink: "#ecf2f8", muted: "#a5bac7", grid: "#29404e", rule: "#3b5361",
+      up: "#ff8791", down: "#4dd6a3", blue: "#87bafc", purple: "#c3a5fc", future: "#203749",
+      amber: "#f3ca7c", ictBuy: "#5edac3", ictSell: "#c3a5fc", ma60: "#86d880",
+    };
+    let palette = (options.dark ?? (document.documentElement.dataset.theme === "dark")) ? darkPalette : lightPalette;
     const host = options.host;
     host.innerHTML = '<div class="stock-research-svg-wrap"><svg id="stock-research-svg" role="img" tabindex="0" aria-label="真实历史、结构参考与冻结预测连续时间轴；左右方向键平移，加减键缩放，Home恢复"></svg><div id="stock-research-tooltip" class="stock-research-tooltip" hidden></div></div>';
     const svg = $("stock-research-svg");
     const tooltip = $("stock-research-tooltip");
     const chipHost = $("stock-research-chip-profile");
-    const chipControl = document.querySelector('[data-research-layer="chips"]');
+    const chipControl = scope.querySelector('[data-research-layer="chips"]');
     const state = {
-      data: null, view: null, B: [], F: [], N: 0, H: 0, T: 0, lastIndex: -1, last: null,
+      data: null, view: null, B: [], F: [], fusion: [], N: 0, H: 0, T: 0, lastIndex: -1, last: null,
       dates: [], dateIndex: new Map(), frequency: "日线", start: 0, end: 0,
       layers: { structure: true, zones: true, fractals: false, sources: true, wyckoff: true,
-        divergences: false, ict: true, prediction: true, band: true, samples: false,
+        divergences: false, ict: true, prediction: true, fusion: true, candles: false, cutoff: true, band: true, samples: false,
         volume: true, ma: false, boll: false, chips: false },
       hover: null, pinned: false, drag: null, geometry: null,
     };
@@ -79,8 +88,9 @@
       const inspectedDay = state.dates[state.hover], pinned = state.pinned;
       state.frequency = name;
       resetDataWindow();
+      if (!options.historyOnly) buildForecastDetails(state.data.prediction);
       updatePredictionControls();
-      for (const button of document.querySelectorAll("[data-stock-frequency]")) {
+      for (const button of scope.querySelectorAll("[data-stock-frequency]")) {
         button.setAttribute("aria-pressed", String(button.dataset.stockFrequency === name));
       }
       const index = inspectedDay && indexForDate(inspectedDay);
@@ -92,7 +102,11 @@
     function resetDataWindow() {
       const view = currentView();
       state.B = view?.bars || [];
-      state.F = state.frequency === "日线" ? state.data?.prediction?.forecast || [] : [];
+      state.indicators = new Map((view?.indicators?.rows || []).map(row => [short(row.time), row]));
+      state.F = !options.historyOnly && state.frequency === "日线" ? state.data?.prediction?.forecast || [] : [];
+      const fusion = state.data?.prediction?.fusion;
+      state.fusion = state.F.length && fusion?.status === "available" && fusion.forecast?.length === state.F.length
+        && state.F.every((row, index) => row.date === fusion.forecast[index].date) ? fusion.forecast : [];
       state.N = state.B.length;
       state.H = state.F.length;
       state.T = state.N + state.H;
@@ -103,19 +117,31 @@
       state.start = 0;
       state.end = Math.max(0, state.T - 1);
       state.hover = state.pinned = null;
+      tooltip.hidden = true;
+      // Keep each future session wide enough to inspect on a phone; the full history stays pannable.
+      if (state.H && svg.clientWidth < 580) state.start = Math.max(0, state.N - 20);
+      for (const button of scope.querySelectorAll("[data-stock-window]")) {
+        button.classList.toggle("active", button.dataset.stockWindow === (state.start ? "20" : "all"));
+      }
     }
 
     function mount(view) {
       state.view = view;
       state.data = view.research;
+      const prediction = state.data.prediction;
+      if (prediction?.forecast?.length && prediction.forecast[0].date <= state.data.bars?.at(-1)?.time) {
+        state.data = { ...state.data, prediction: { status: "unavailable", forecast: [],
+          reason: "预测日期与已有历史或停牌记录重叠，已保留原图。" } };
+      }
       state.frequency = "日线";
+      if (view.forecast_run_id) state.layers.prediction = state.layers.fusion = true;
       resetDataWindow();
       buildDetails();
-      updateQuality();
+      if (!options.historyOnly) updateQuality();
       updatePredictionControls();
       inspect(latestVisibleIndex());
       draw();
-      for (const button of document.querySelectorAll("[data-stock-frequency]")) {
+      for (const button of scope.querySelectorAll("[data-stock-frequency]")) {
         const rows = state.data.layers?.frequencies?.[button.dataset.stockFrequency]?.bars || [];
         button.disabled = !rows.length;
         button.setAttribute("aria-pressed", String(button.dataset.stockFrequency === "日线"));
@@ -130,25 +156,85 @@
       const sample = Number.isFinite(quality.valid_fraction)
         ? `有效 ${quality.valid_samples ?? "—"}/${quality.requested_samples ?? "—"} · 有效率 ${percent(quality.valid_fraction, 1)} / 门槛 ${percent(quality.minimum_valid_fraction ?? .8, 0)}`
         : "没有可评估的样本统计";
-      badge.innerHTML = `<strong>${escape(statusNames[prediction.status] || "预测不可用")}</strong><span>${escape(prediction.reason || "未提供预测工件。")}</span><small>${escape(sample)} · 页面未触发推理</small>`;
-      $("stock-research-scenario-note").textContent = state.H ? `末真实收盘连接 ${state.H} 日冻结情景；不是实际成交` : "没有未来路径；未推算或补造交易日期";
+      badge.innerHTML = `<strong>${escape(statusNames[prediction.status] || "预测不可用")}</strong><span>${escape(prediction.reason || "未提供预测工件。")}</span><small>${escape(sample)}</small>`;
     }
 
     function updatePredictionControls() {
-      const prediction = state.data?.prediction;
-      for (const layer of ["prediction", "band", "samples"]) {
-        const input = document.querySelector(`[data-research-layer="${layer}"]`);
-        const hasPoints = layer !== "samples" || Boolean(prediction?.samples?.length);
-        input.disabled = !state.H || !hasPoints;
-        input.checked = !input.disabled && state.layers[layer];
-      }
       chipControl.disabled = state.frequency !== "日线";
       chipControl.checked = !chipControl.disabled && state.layers.chips;
+      if (options.historyOnly) return;
+      const prediction = state.data?.prediction;
+      for (const layer of ["prediction", "fusion", "candles", "band", "samples", "cutoff"]) {
+        const input = document.querySelector(`[data-research-layer="${layer}"]`);
+        input.disabled = !state.H || (layer === "samples" && !prediction?.samples?.length)
+          || (layer === "fusion" && !state.fusion.length) || (layer === "candles" && !state.F.every(available));
+        input.checked = !input.disabled && state.layers[layer];
+      }
       $("stock-layer-status").textContent = state.frequency !== "日线" ? "筹码估算及冻结情景仅供日线"
         : statusNames[prediction?.status] || "预测不可用";
       $("stock-research-period-note").textContent = state.frequency === "日线"
         ? "真实历史与冻结情景共用时间轴" : `${state.frequency}成交量为当期累计，形成中周期单独标记`;
-      document.querySelector('[data-stock-window="20"]').textContent = state.H ? "20根＋预测" : "20根";
+      for (const button of document.querySelectorAll('[data-stock-window]:not([data-stock-window="all"])')) {
+        button.title = state.H ? `${button.dataset.stockWindow} 根历史日线和 ${state.H} 日预测` : "";
+      }
+      $("stock-research-scenario-note").textContent = state.frequency !== "日线" ? "请切回日线查看未来路径" :
+        state.H ? `末真实收盘连接 ${state.H} 日冻结情景，预测不代表成交` :
+          prediction?.status === "unavailable" ? "预测不可用，请展开图层查看原因" : "点击「执行未来预测」生成五日路径";
+    }
+
+    function buildForecastDetails(prediction) {
+      const panel = $("stock-forecast-summary"), detail = $("stock-research-forecast-table");
+      panel.hidden = !state.H;
+      if (!state.H) {
+        panel.replaceChildren();
+        const note = state.frequency !== "日线" ? "请切回日线查看未来路径" : prediction.reason || "未生成未来路径";
+        detail.innerHTML = `<p class="stock-research-note">${escape(note)}</p>`;
+        return;
+      }
+      const fusion = prediction.fusion, paths = prediction.samples || [], lastClose = state.last.close;
+      const kronos = state.F.at(-1), fused = state.fusion.at(-1);
+      const up = paths.length ? paths.filter((path) => path.at(-1)[3] > lastClose).length / paths.length : null;
+      const info = prediction.parameters || {};
+      const metrics = [
+        ['<span class="stock-forecast-key">Kronos P50</span>', fmt(kronos.close)],
+        ["五日中位变化", percent(kronos.close / lastClose - 1)],
+        ["上涨样本比例", percent(up, 1)],
+      ];
+      if (fused) metrics.push(
+        ['<span class="stock-forecast-key fused">融合 P50</span>', fmt(fused.close)],
+        ["融合中位变化", percent(fused.close / lastClose - 1)],
+        ["路径倾向 / 100", fmt(fusion.score, 1)],
+      );
+      const experts = Object.entries({ rag: "RAG", knn: "KNN", multimodal: "多模态" })
+        .filter(([key]) => fusion?.experts?.[key]);
+      const rows = experts.map(([key, label]) => {
+        const expert = fusion.experts[key];
+        return [label, percent(expert.score, 3), percent(expert.rank, 1), fmt(fusion.weights?.[key], 4)];
+      });
+      const sources = experts.map(([key, label]) => {
+        const expert = fusion.experts[key];
+        const facts = [label, expert.as_of, expert.source, finite(expert.neighbors) ? `${expert.neighbors} 个近邻` : "",
+          finite(expert.similarity) ? `相似度 ${fmt(expert.similarity, 3)}` : "", expert.reason];
+        return `<p>${escape(facts.filter(Boolean).join(" · "))}</p>`;
+      });
+      const reason = fusion?.status !== "disabled" && fusion?.reason;
+      panel.innerHTML = `<header><strong>第 5 日 · ${escape(kronos.date)}</strong><span>${escape(info.lookback)} 根输入 · ${paths.length} 条有效路径</span></header>
+        <dl>${metrics.map(([label, value]) => `<div><dt>${label}</dt><dd>${escape(value)}</dd></div>`).join("")}</dl>
+        ${prediction.status === "fail" ? '<p class="stock-forecast-reason">质量未通过，仅展示采样情景。</p>' : ""}
+        ${fused ? `<p>融合研究候选 · 专家${escape(fusion.agreement)} · 路径倾向以 50 为中性，分值不代表胜率。</p>` : ""}
+        ${reason ? `<p class="stock-forecast-reason">${escape(reason)}</p>` : ""}
+        ${rows.length ? `<div class="table-scroll">${table(["专家", "五日超额 Q50", "截面分位", "校准系数"], rows)}</div>` : ""}
+        ${fusion?.experts?.rag?.reason ? `<p class="stock-forecast-reason">RAG · ${escape(fusion.experts.rag.reason)}</p>` : ""}
+        <details><summary>预测参数与评分来源</summary>
+          <p>截止 ${escape(short(state.last.time))} · 温度 ${fmt(info.temperature)} · Top-p ${fmt(info.top_p)} · 种子 ${escape(info.seed)}</p>
+          ${fusion?.fit ? `<p>滚动校准 · ${escape(fusion.fit.n)} 个样本 · 标签截至 ${escape(fusion.fit.last_label)}</p>` : ""}
+          ${state.view.forecast_run_id ? `<p>独立预测 · ${escape(state.view.forecast_run_id)}</p>` : ""}
+          ${sources.join("")}
+        </details>`;
+      const stats = (row) => [fmt(row.close_p10), fmt(row.close), fmt(row.close_p90), percent(row.close / lastClose - 1)];
+      const headers = (label) => ["P10", "P50", "P90", "较末收盘变化"].map((name) => label + " " + name);
+      detail.innerHTML = table(["交易日期", ...headers("Kronos"), ...(fused ? headers("融合") : []), "模型中位量"],
+        state.F.map((row, index) => [row.date, ...stats(row), ...(fused ? stats(state.fusion[index]) : []), volume(row.volume)]));
     }
 
     function buildDetails() {
@@ -169,15 +255,18 @@
       for (const pen of daily.pens || []) history.push(["CZSC 笔", `${short(pen.start_time)} → ${short(pen.end_time)}`, `${fmt(pen.start_price)} → ${fmt(pen.end_price)}`, short(pen.confirmation_time), pen.display_confirmed ? "已确认 / 回溯锚点" : "形成中"]);
       for (const gap of data.ict?.recent_fvgs || []) history.push([`${gap.direction === "bearish" ? "空头" : "多头"} FVG`, (gap.candle_dates || []).join(" / "), `${fmt(gap.zone[0])}–${fmt(gap.zone[1])}`, short(gap.confirmed_time), gap.lifecycle?.status || "未报告"]);
       $("stock-research-history-table").innerHTML = history.length ? table(["方法", "锚点 / 三根K线", "价格", "确认时钟", "状态"], history) : '<p class="stock-research-note">本窗口没有可展示的确认结构。</p>';
-      const forecast = prediction.forecast || [];
-      $("stock-research-forecast-table").innerHTML = forecast.length ? table(["交易日期", "P10 收盘", "中位收盘", "P90 收盘", "中位变化 / 末收盘", "中位量（模型）"], forecast.map((row) => [row.date, fmt(row.close_p10), fmt(row.close), fmt(row.close_p90), percent(row.close / state.last.close - 1), volume(row.volume)])) : `<p class="stock-research-note">${escape(statusNames[prediction.status] || "预测不可用")}：${escape(prediction.reason || "没有已评估的未来路径")}</p>`;
+      if (options.historyOnly) return;
+      buildForecastDetails(prediction);
       $("stock-research-audit").textContent = JSON.stringify({ meta: data.meta, prediction: { ...prediction, samples: `${prediction.samples?.length || 0} 条有效路径` }, notices: data.notices }, null, 2);
       renderSourceEvents();
     }
 
+    let eventFilter = null;
     function renderSourceEvents() {
       const family = $("stock-research-event-family")?.value || "";
       const selected = state.pinned && state.hover !== null && state.hover < state.N ? periodKey(state.dates[state.hover]) : null;
+      if (options.historyOnly && eventFilter === family + "|" + selected) return;
+      eventFilter = family + "|" + selected;
       const source = (state.data?.layers?.source_events || []).filter((row) => (!family || row.source === family) && (!selected || periodKey(row.date) === selected));
       const candidates = (state.data?.ict?.candidates || []).filter((row) => (!family || family === "ict") && (!selected || periodKey(row.sweep?.time) === selected)).map((row) => ({ source: "ict", date: row.sweep.time, side: row.direction === "long" ? "BUY" : "SELL", event_type: `${row.direction === "long" ? "SSL" : "BSL"} 机械候选`, first_available_at: row.sweep.time, reference_price: row.sweep.extreme, evidence: row }));
       const rows = [...source, ...candidates].sort((a, b) => short(b.date).localeCompare(short(a.date)));
@@ -190,8 +279,7 @@
       const historical = index < state.N;
       const bar = historical ? state.B[index] : state.F[index - state.N];
       options.onInspect?.(historical ? bar : null, historical ? null : bar, state.dates[index], state.frequency);
-      const rows = currentView()?.indicators?.rows || [];
-      const indicator = historical ? rows.find((row) => short(row.time) === short(bar.time)) : null;
+      const indicator = historical ? state.indicators.get(short(bar.time)) : null;
       const chips = historical && state.frequency === "日线" && currentView()?.indicators?.chip_profiles?.[short(bar.time)];
       const metrics = indicator ? [
         `MA5 ${fmt(indicator.ma5)}`, `MA10 ${fmt(indicator.ma10)}`, `MA20 ${fmt(indicator.ma20)}`, `MA60 ${fmt(indicator.ma60)}`,
@@ -218,7 +306,7 @@
       if (state.layers.ma) for (const n of [5, 10, 20, 60]) specs.push([`ma${n}`, palette[`ma${n}`], ""]);
       if (state.layers.boll) for (const key of ["boll_upper", "boll_mid", "boll_lower"]) specs.push([key, palette.blue, "4 3"]);
       if (state.layers.chips && state.frequency === "日线") for (const key of ["chip70_low", "chip50", "chip70_high"]) specs.push([key, palette.chips, "3 3"]);
-      const rows = currentView()?.indicators?.rows || [];
+      if (state.layers.supertrend && state.frequency === "日线") specs.push(["supertrend", palette.purple, ""]);
       const output = [];
       for (const [key, color, dash] of specs) {
         let points = [];
@@ -227,7 +315,7 @@
           points = [];
         };
         for (let index = state.start; index <= Math.min(state.N - 1, state.end); index++) {
-          const row = rows.find((item) => short(item.time) === short(state.B[index].time));
+          const row = state.indicators.get(short(state.B[index].time));
           const value = row?.[key];
           if (finite(value)) {
             context.values.push(value);
@@ -246,7 +334,7 @@
       if (state.layers.divergences) for (const row of view?.divergences || []) rows.push({ family: "divergences", time: row.time, side: row.kind === "top" ? "SELL" : "BUY", label: row.label, detail: `MACD面积 ${fmt(row.previous_macd_area, 4)} → ${fmt(row.macd_area, 4)}；仅作背驰参考` });
       const sources = state.data.layers.source_events || [];
       if (state.layers.sources) for (const row of sources) rows.push({ family: "sources", time: row.date, side: row.side, label: `${row.source === "structure" ? "结" : "量"}${row.side === "BUY" ? " B" : " S"}`, detail: `${row.event_type}；参考价 ${fmt(row.reference_price)}；非成交价` });
-      if (state.layers.wyckoff) for (const row of sources.filter((item) => item.source === "wyckoff")) rows.push({ family: "wyckoff", time: row.date, side: row.side, label: row.event_type, color: row.side === "BUY" ? palette.wyckoffBuy : palette.wyckoffSell, shape: row.side === "BUY" ? "circle" : "square", detail: "威科夫机械量价参考；不等于 Wyckoff 全流程确认" });
+      if (state.layers.wyckoff) for (const row of sources.filter((item) => item.source === "wyckoff")) rows.push({ family: "wyckoff", time: row.date, side: row.side, label: row.marker_label || row.event_type, color: row.side === "BUY" ? palette.wyckoffBuy : palette.wyckoffSell, shape: row.side === "BUY" ? "circle" : "square", detail: "威科夫机械量价参考；不等于 Wyckoff 全流程确认" });
       if (state.layers.ict && state.frequency === "日线") for (const row of state.data.ict?.candidates || []) rows.push({ family: "ict", time: row.sweep.time, side: row.direction === "long" ? "BUY" : "SELL", label: row.direction === "long" ? "SSL候选" : "BSL候选", color: row.direction === "long" ? palette.ictBuy : palette.ictSell, shape: row.direction === "long" ? "circle" : "square", detail: `${row.mechanical_status}；${row.reason}` });
       return rows;
     }
@@ -364,14 +452,23 @@
       const clipX = (index) => Math.max(left, Math.min(W - right, x(index)));
       const context = { x, values: [], interaction: [] };
       const values = [];
+      const overlay = !options.historyOnly && state.frequency === "日线" ? window.StockLab?.overlay(state.view?.symbol) : null;
+      if (overlay) {
+        for(let i=state.start;i<=Math.min(state.end,state.N-1);i++){
+          const cost=overlay.costs.get(short(state.B[i]?.time));
+          if(finite(cost))values.push(cost);
+        }
+      }
       for (let index = state.start; index <= Math.min(state.end, state.N - 1); index++) if (available(state.B[index])) values.push(state.B[index].low, state.B[index].high);
-      if (state.layers.prediction) {
+      const showFusion = state.layers.fusion && state.fusion.length > 0;
+      const bandRows = showFusion ? state.fusion : state.F;
+      if (state.H) {
         for (let index = Math.max(state.N, state.start); index <= state.end; index++) {
-          const row = state.F[index - state.N];
-          if (row) {
-            values.push(row.close);
-            if (state.layers.band) values.push(row.close_p10, row.close_p90);
-          }
+          const i = index - state.N, row = state.F[i];
+          if (state.layers.prediction) values.push(row.close);
+          if (showFusion) values.push(state.fusion[i].close);
+          if (state.layers.candles && available(row)) values.push(row.low, row.high);
+          if (state.layers.band) values.push(bandRows[i].close_p10, bandRows[i].close_p90);
         }
         if (state.layers.samples) for (const path of state.data.prediction.samples || []) for (let index = Math.max(state.N, state.start); index <= state.end; index++) if (finite(path[index - state.N]?.[3])) values.push(path[index - state.N][3]);
       }
@@ -400,18 +497,33 @@
       const fvg = state.data.ict?.latest_fvg;
       if (state.frequency === "日线" && state.layers.ict && fvg?.zone) {
         const index = indexForDate(fvg.confirmed_time), life = fvg.lifecycle || {}, end = life.is_active ? state.N - 1 : indexForDate(life.close_through_date) ?? state.N - 1;
-        if (Number.isInteger(index) && end >= state.start) {
+        if (Number.isInteger(index) && index <= state.end && end >= state.start) {
           const xx = clipX(index - .35), width = Math.max(1, clipX(end + .45) - xx);
           output += `<rect x="${xx}" y="${y(fvg.zone[1])}" width="${width}" height="${Math.max(2, y(fvg.zone[0]) - y(fvg.zone[1]))}" fill="${palette.ictBuy}" fill-opacity=".1" stroke="${palette.ictBuy}" stroke-opacity=".65"/>`;
           context.interaction.push({ x0: xx, x1: xx + width, y0: y(fvg.zone[1]) - 7, y1: y(fvg.zone[0]) + 7, text: `严格三K线 FVG ${fmt(fvg.zone[0])}–${fmt(fvg.zone[1])}`, detail: `确认 ${short(fvg.confirmed_time)}；${life.status || "生命周期未报告"}；非买卖确认` });
         }
       }
-      if (state.layers.prediction && state.H) {
-        const points = (key) => [[state.lastIndex, state.last.close], ...state.F.map((row, index) => [state.N + index, row[key]])].map(([index, value]) => [x(index), y(value)]);
-        if (state.layers.samples) for (const path of state.data.prediction.samples || []) output += `<g opacity=".22">${line([[x(state.lastIndex), y(state.last.close)], ...path.map((row, index) => [x(state.N + index), y(row[3])])], palette.sample, .8)}</g>`;
-        if (state.layers.band) output += `<polygon points="${points("close_p90").concat(points("close_p10").reverse()).map((point) => point.join(",")).join(" ")}" fill="${palette.band}" fill-opacity=".25"/>${line(points("close_p90"), palette.band, .8)}${line(points("close_p10"), palette.band, .8)}`;
-        output += line(points("close"), palette.blue, 2.4, "6 4");
-        state.F.forEach((row, index) => { if (state.N + index >= state.start && state.N + index <= state.end) output += `<circle cx="${x(state.N + index)}" cy="${y(row.close)}" r="2.7" fill="${palette.surface}" stroke="${palette.blue}" stroke-width="1.7"/>`; });
+      if (state.H && state.end >= state.N) {
+        const points = (rows, key) => [[x(state.lastIndex), y(state.last.close)], ...rows.map((row, i) => [x(state.N + i), y(row[key])])];
+        if (state.layers.samples) for (const path of state.data.prediction.samples || []) output += `<g opacity=".12">${line(points(path, 3), palette.sample, .8)}</g>`;
+        if (state.layers.band) {
+          const upper = points(bandRows, "close_p90"), lower = points(bandRows, "close_p10");
+          const tint = showFusion ? palette.purple : palette.blue;
+          output += `<polygon points="${upper.concat(lower.reverse()).join(" ")}" fill="${tint}" fill-opacity=".12"/>${line(upper, tint, .7)}${line(lower, tint, .7)}`;
+        }
+        if (state.layers.candles) state.F.forEach((row, i) => {
+          if (!available(row)) return;
+          const xx = x(state.N + i), width = Math.max(1, Math.min(17, step * .56));
+          const color = row.close >= row.open ? palette.up : palette.down;
+          output += line([[xx, y(row.high)], [xx, y(row.low)]], color);
+          output += `<rect x="${xx - width / 2}" y="${Math.min(y(row.open), y(row.close))}" width="${width}" height="${Math.max(1, Math.abs(y(row.open) - y(row.close)))}" fill="${palette.surface}" stroke="${color}"/>`;
+        });
+        if (state.layers.prediction) output += `<g data-stock-path="kronos">${line(points(state.F, "close"), palette.blue, 2.2, "5 3")}</g>`;
+        if (showFusion) output += `<g data-stock-path="fusion">${line(points(state.fusion, "close"), palette.purple, 2.1)}</g>`;
+        if (showFusion || state.layers.prediction) (showFusion ? state.fusion : state.F).forEach((row, i) => {
+          const xx = x(state.N + i);
+          output += `<circle cx="${xx}" cy="${y(row.close)}" r="2.6" fill="${palette.surface}" stroke="${showFusion ? palette.purple : palette.blue}" stroke-width="1.5"/>`;
+        });
       }
       for (let index = Math.max(0, state.start); index <= Math.min(state.N - 1, state.end); index++) {
         const bar = state.B[index];
@@ -421,6 +533,24 @@
         output += `<line x1="${xx}" y1="${y(bar.high)}" x2="${xx}" y2="${y(bar.low)}" stroke="${color}"/><rect x="${xx - width / 2}" y="${Math.min(y(bar.open), y(bar.close))}" width="${width}" height="${Math.max(1, Math.abs(y(bar.open) - y(bar.close)))}" fill="${color}"/>`;
       }
       output += drawIndicators(context);
+      if (overlay) {
+        output+='<g data-layer="close-ledger">';
+        for(let i=Math.max(state.start,0);i<=Math.min(state.end,state.N-1);i++){
+          const bar=state.B[i], day=short(bar?.time);
+          if(!available(bar))continue;
+          const cost=overlay.costs.get(day), trade=overlay.trades.get(day);
+          if(finite(cost))output+=line([[x(i-.5),y(cost)],[x(i+.5),y(cost)]],palette.gold,2);
+          if(!trade)continue;
+          const buy=trade.action==="BUY", price=trade.price;
+          const label=buy?(trade.position_after>trade.shares?"加":"买"):trade.action==="SELL"?"卖":"减";
+          const py=Math.max(top+10,Math.min(priceBottom-10,y(price)));
+          output+='<circle cx="'+x(i)+'" cy="'+py+'" r="9" fill="'+(buy?"#b63145":"#05704c")+'"/>'+
+            '<text style="fill:#fff" x="'+x(i)+'" y="'+(py+4)+'" font-size="11" text-anchor="middle">'+label+"</text>";
+          context.interaction.push({x0:x(i)-9,x1:x(i)+9,y0:py-9,y1:py+9,text:"模拟"+label+" · "+trade.shares+" 股",
+            detail:trade.signal_date+" 信号 · "+day+" 成交 "+fmt(price)+" 元"});
+        }
+        output+="</g>";
+      }
       if (state.layers.structure) for (const pen of currentView()?.pens || []) {
         const start = indexForDate(pen.start_time), end = indexForDate(pen.end_time);
         if (Number.isInteger(start) && Number.isInteger(end)) output += line([[x(start), y(pen.start_price)], [x(end), y(pen.end_price)]], palette.blue, pen.display_confirmed ? 2 : 1.4, pen.display_confirmed ? "" : "5 4");
@@ -428,9 +558,14 @@
       output += drawMarkers(context);
       if (state.lastIndex >= state.start && state.lastIndex <= state.end) output += line([[left, y(state.last.close)], [W - right, y(state.last.close)]], palette.muted, .7, "2 4");
       output += "</g>";
-      if (state.lastIndex >= state.start && state.lastIndex <= state.end) output += `<line x1="${x(state.lastIndex)}" y1="${top}" x2="${x(state.lastIndex)}" y2="${volumeBottom}" stroke="${palette.muted}" stroke-dasharray="3 4"/><text x="${left + 3}" y="17">实测截止 ${escape(short(state.last.time))}</text>`;
-      if (state.H && state.end >= state.N) output += `<text x="${W - right - 3}" y="17" text-anchor="end" style="fill:${palette.blue}">未来 ${state.H} 日${state.data.prediction.status === "fail" ? " · 质量未通过" : " · 冻结情景"}</text>`;
-      if (!state.H) output += `<text x="${W - right - 9}" y="${top + 20}" text-anchor="end" style="fill:${palette.amber}">${escape(statusNames[state.data.prediction.status])}；未生成未来路径</text>`;
+      if (state.lastIndex >= state.start && state.lastIndex <= state.end) {
+        if (!state.H || state.layers.cutoff) output += `<line x1="${x(state.lastIndex)}" y1="${top}" x2="${x(state.lastIndex)}" y2="${volumeBottom}" stroke="${palette.muted}" stroke-dasharray="3 4"/>`;
+        output += `<text x="${left + 3}" y="17">实测截止 ${escape(short(state.last.time))}</text>`;
+      }
+      if (state.H && state.end >= state.N) {
+        const tag = state.data.prediction.status === "fail" ? "质量未通过" : showFusion ? "融合情景" : "冻结情景";
+        output += `<text x="${W - right - 3}" y="17" text-anchor="end" style="fill:${showFusion ? palette.purple : palette.blue}">${W < 310 ? "" : "未来 " + state.H + " 日 · "}${tag}</text>`;
+      }
       if (state.layers.volume) output += drawVolume(context, volumeTop);
       const ticks = new Set([state.start, state.end, state.lastIndex]);
       const stride = Math.max(1, Math.ceil(count / (W < 600 ? 4 : 9)));
@@ -439,10 +574,11 @@
       for (const index of [state.end, state.start, state.lastIndex, ...ticks]) if (index >= state.start && index <= state.end && accepted.every((other) => Math.abs(x(index) - x(other)) >= 57)) accepted.push(index);
       for (const index of accepted.sort((a, b) => a - b)) output += `<text x="${x(index)}" y="${bottom}" text-anchor="middle">${escape(state.dates[index].slice(5))}</text>`;
       if (state.hover !== null && state.hover >= state.start && state.hover <= state.end) {
-        const xx = x(state.hover), row = state.hover < state.N ? state.B[state.hover] : state.F[state.hover - state.N];
+        const xx = x(state.hover), row = state.hover < state.N ? state.B[state.hover] : bandRows[state.hover - state.N];
         output += `<line x1="${xx}" y1="${top}" x2="${xx}" y2="${volumeBottom}" stroke="${palette.muted}" stroke-opacity=".65" stroke-dasharray="3 3"/>`;
-        if (finite(row?.close)) output += `<circle cx="${xx}" cy="${y(row.close)}" r="4" fill="${palette.surface}" stroke="${state.hover < state.N ? palette.muted : palette.blue}" stroke-width="1.6"/>`;
+        if (finite(row?.close)) output += `<circle cx="${xx}" cy="${y(row.close)}" r="4" fill="${palette.surface}" stroke="${state.hover < state.N ? palette.muted : showFusion ? palette.purple : palette.blue}" stroke-width="1.6"/>`;
       }
+      if (options.decorate) output += options.decorate(context, state, indexForDate);
       svg.setAttribute("viewBox", `0 0 ${W} ${height}`);
       svg.innerHTML = output;
       state.geometry = context;
@@ -453,6 +589,7 @@
       $("stock-research-pan").disabled = count === state.T;
       $("stock-research-selection").hidden = !state.pinned;
       $("stock-research-selection-caption").textContent = state.pinned ? `固定日期 ${state.dates[state.hover]}${state.hover < state.N ? " · 历史实测" : " · 模型情景"}` : "";
+      if (options.historyOnly) renderSourceEvents();
       drawChips(context);
       scheduleMarkers();
     }
@@ -565,16 +702,16 @@
       draw();
     }
 
-    for (const input of document.querySelectorAll("[data-research-layer]")) input.addEventListener("change", () => {
+    for (const input of scope.querySelectorAll("[data-research-layer]")) input.addEventListener("change", () => {
       state.layers[input.dataset.researchLayer] = input.checked;
       draw();
     });
-    for (const button of document.querySelectorAll("[data-stock-frequency]")) button.addEventListener("click", () => setFrequency(button.dataset.stockFrequency));
-    for (const button of document.querySelectorAll("[data-stock-window]")) button.addEventListener("click", () => {
-      for (const other of document.querySelectorAll("[data-stock-window]")) other.classList.toggle("active", other === button);
+    for (const button of scope.querySelectorAll("[data-stock-frequency]")) button.addEventListener("click", () => setFrequency(button.dataset.stockFrequency));
+    for (const button of scope.querySelectorAll("[data-stock-window]")) button.addEventListener("click", () => {
+      for (const other of scope.querySelectorAll("[data-stock-window]")) other.classList.toggle("active", other === button);
       setWindow(button.dataset.stockWindow === "all" ? state.T : Number(button.dataset.stockWindow) + state.H);
     });
-    const researchTabs = [...document.querySelectorAll("[data-research-tab]")];
+    const researchTabs = [...scope.querySelectorAll("[data-research-tab]")];
     function selectResearchTab(button, focus = false) {
       for (const other of researchTabs) {
         const selected = other === button;
@@ -643,8 +780,12 @@
     });
     svg.addEventListener("pointerup", (event) => {
       if (state.drag && !state.drag.moved) {
-        state.pinned = !state.pinned;
-        inspect(indexAt(event));
+        const index = indexAt(event);
+        state.pinned = !state.pinned || state.hover !== index;
+        inspect(index);
+        if (state.pinned && state.frequency === "日线" && index < state.N && available(state.B[index])) {
+          options.onDaySelected?.(state.dates[index]);
+        }
       }
       state.drag = null;
       draw();
@@ -662,7 +803,10 @@
       if (["+", "="].includes(event.key)) zoom(.8);
       else if (event.key === "-") zoom(1.25);
       else if (event.key === "Home") setWindow(state.T);
-      else if (["ArrowLeft", "ArrowRight"].includes(event.key)) {
+      else if (options.historyOnly && ["ArrowLeft", "ArrowRight"].includes(event.key)) {
+        const index = Math.max(0, Math.min(state.N - 1, state.hover + (event.key === "ArrowLeft" ? -1 : 1)));
+        locate(state.dates[index]);
+      } else if (["ArrowLeft", "ArrowRight"].includes(event.key)) {
         const count = state.end - state.start + 1;
         state.start = Math.max(0, Math.min(state.T - count, state.start + (event.key === "ArrowLeft" ? -2 : 2)));
         state.end = state.start + count - 1;
@@ -684,11 +828,11 @@
 
     $("stock-research-reset-selection").addEventListener("click", resetSelection);
     document.addEventListener("keydown", (event) => {
-      if (event.key === "Escape" && !$("page-stock-chart").hidden) {
+      if (event.key === "Escape" && (options.scope ? scope.isConnected : !$("page-stock-chart").hidden)) {
         resetSelection();
         if ($("stock-chart-stage-workspace").classList.contains("stock-research-expanded")) exitExpanded();
       }
-    });
+    }, { signal });
     $("stock-research-fullscreen").addEventListener("click", async () => {
       if (document.fullscreenElement) await document.exitFullscreen();
       else if ($("stock-chart-stage-workspace").classList.contains("stock-research-expanded")) exitExpanded();
@@ -702,8 +846,13 @@
         }
       }
     });
-    document.addEventListener("fullscreenchange", updateFullscreenControl);
+    document.addEventListener("fullscreenchange", updateFullscreenControl, { signal });
     const resizeObserver = new ResizeObserver(() => { if (state.data) draw(); });
+    if (!options.historyOnly) document.addEventListener("khquant:daily-overlay", () => { if (state.data) draw(); }, { signal });
+    document.addEventListener("khquant:theme", event => {
+      palette = event.detail === "dark" ? darkPalette : lightPalette;
+      if (state.data) draw();
+    }, { signal });
     resizeObserver.observe(host);
     resizeObserver.observe(host.parentElement);
 
@@ -711,6 +860,18 @@
       mount,
       point,
       locate,
+      zoom,
+      setFrequency,
+      setTheme: dark => { palette = dark ? darkPalette : lightPalette; draw(); },
+      destroy() {
+        listeners.abort();
+        resizeObserver.disconnect();
+        cancelAnimationFrame(renderFrame);
+        state.data = null;
+        if ($("stock-chart-stage-workspace")?.classList.contains("stock-research-expanded") || scope.contains(document.fullscreenElement)) {
+          document.body.classList.remove("stock-research-expanded-open");
+        }
+      },
       fit: () => setWindow(state.T),
       resize: draw,
       compact: () => state.geometry ? state.geometry.step < 13 : false,
